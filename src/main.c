@@ -259,7 +259,7 @@ static void map_to_logical(float sx, float sy, int win_w, int win_h,
 }
 
 static bool sidebar_on_left(int rotation) {
-    return (rotation == 90);
+    return (rotation == 270);
 }
 
 static float content_x(int rotation) {
