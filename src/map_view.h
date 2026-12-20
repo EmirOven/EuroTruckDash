@@ -14,7 +14,17 @@
  *   Header (12 bytes): magic[4], uint32_t version(1), uint32_t point_count
  *   Records (12 bytes each): float x, float z, uint32_t flags
  *     flags bit 0 = roundabout exit (exit number in bits 1..3)
+ *
+ * Binary format for <config_dir>/map/pois.bin (magic "ETDP"):
+ *   Header (12 bytes): magic[4], uint32_t version(1), uint32_t poi_count
+ *   Records (12 bytes each): float x, float z, uint8_t kind (ETS2_CTX_*), uint8_t pad[3]
  */
+
+typedef struct {
+    float x, z;
+    uint8_t kind; /* ETS2_CTX_REFUEL..ETS2_CTX_JOB */
+    uint8_t pad[3];
+} map_poi_t;
 
 typedef struct {
     float x0, z0;
@@ -33,14 +43,23 @@ typedef struct {
     route_point_t *route;
     uint32_t route_count;
 
+    map_poi_t *pois;
+    uint32_t poi_count;
+
     float scale; /* pixels per world meter */
 } map_data_t;
 
 /* Load roads.bin and route.bin from <config_dir>/map/. Missing files are non-fatal. */
 void map_data_load(map_data_t *map, const char *config_dir);
 
-/* Free allocated road/route arrays. */
+/* Free allocated road/route/poi arrays. */
 void map_data_free(map_data_t *map);
+
+/*
+ * Return the ETS2_CTX_* kind of the closest POI within radius_m of (tx, tz),
+ * or 0 (ETS2_CTX_NONE) if none is in range.
+ */
+uint32_t map_find_nearby_poi(const map_data_t *map, float tx, float tz, float radius_m);
 
 /*
  * Locally compute next turn-by-turn maneuver (within max_dist_m, e.g. 3000m)

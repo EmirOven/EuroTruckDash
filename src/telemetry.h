@@ -6,6 +6,7 @@
 
 #define TELEMETRY_UDP_PORT 25555
 #define TELEMETRY_MAGIC    "ETDT"
+#define TELEMETRY_JOB_MAGIC "ETDJ"
 #define TELEMETRY_VERSION  1
 
 /* Bit flags for packet.flags */
@@ -42,6 +43,20 @@ typedef enum {
     NAV_ROUNDABOUT_6 = 13,
 } nav_maneuver_t;
 
+/* Optional contextual trigger codes (ETS2 station/parking/service zones) */
+typedef enum {
+    ETS2_CTX_NONE    = 0,
+    ETS2_CTX_REFUEL  = 1,
+    ETS2_CTX_SLEEP   = 2,
+    ETS2_CTX_SERVICE = 3,
+    ETS2_CTX_FERRY   = 4,
+    ETS2_CTX_DELIVER = 5,
+    ETS2_CTX_JOB     = 6,
+} ets2_context_action_t;
+
+/* Default generic HID button index (0-based) for confirming ETS2 popups (Button 16) */
+#define ETS2_CTX_HID_BUTTON 15
+
 /* Packed little-endian UDP packet (56 bytes) */
 typedef struct __attribute__((packed)) {
     char     magic[4];         /* "ETDT" */
@@ -64,8 +79,26 @@ typedef struct __attribute__((packed)) {
     float    truck_x;          /* world X coordinate */
     float    truck_z;          /* world Z coordinate */
     float    heading_deg;      /* 0..360 heading */
-    uint32_t reserved;
+    uint32_t context_action;   /* ets2_context_action_t */
 } telemetry_packet_t;
+
+/* Packed little-endian job info UDP packet (140 bytes) */
+typedef struct __attribute__((packed)) {
+    char     magic[4];          /* "ETDJ" */
+    uint8_t  version;           /* 1 */
+    uint8_t  active;            /* 0 = no job, 1 = active */
+    uint8_t  cargo_damage_pct;  /* 0..100 */
+    uint8_t  reserved;
+    uint32_t income;            /* euros */
+    uint32_t mass_kg;           /* cargo mass in kg */
+    uint32_t planned_km;        /* total planned distance */
+    uint32_t remaining_km;      /* remaining distance */
+    uint32_t deadline_min;      /* minutes remaining, 0xFFFFFFFF=unknown */
+    char     cargo[32];         /* null-terminated */
+    char     source[32];        /* e.g. "BERLIN / STOKES" */
+    char     dest[32];          /* e.g. "PRAGUE / TRADEAUX" */
+    char     market[16];        /* e.g. "FREIGHT" */
+} telemetry_job_packet_t;
 
 typedef struct {
     int sock_fd;
@@ -79,9 +112,10 @@ bool telemetry_rx_open(telemetry_rx_t *rx, int port);
 void telemetry_rx_close(telemetry_rx_t *rx);
 
 /*
- * Drain all pending UDP packets, returning the latest valid packet in *out.
- * Returns true if at least one valid packet was received.
+ * Drain all pending UDP packets, returning the latest valid telemetry and/or
+ * job packets. Returns bitmask: bit 0 = ETDT received, bit 1 = ETDJ received.
  */
-bool telemetry_rx_poll(telemetry_rx_t *rx, telemetry_packet_t *out);
+int telemetry_rx_poll(telemetry_rx_t *rx, telemetry_packet_t *out_tel,
+                      telemetry_job_packet_t *out_job);
 
 #endif /* TELEMETRY_H */

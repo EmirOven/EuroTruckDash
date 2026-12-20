@@ -399,7 +399,17 @@ bool fbdev_poll_menu_keys(fbdev_backend_t *fb, int *page_event, int *vol_event) 
             size_t count = (size_t)n / sizeof(struct input_event);
             for (size_t i = 0; i < count; i++) {
                 const struct input_event *ev = &evs[i];
-                if (ev->type != EV_KEY || ev->value != 1) {
+                if (ev->type != EV_KEY) {
+                    continue;
+                }
+                if (ev->code == KEY_POWER || ev->code == KEY_END) {
+                    if (ev->value == 1) {
+                        fb->top_btn_held = true;
+                    } else if (ev->value == 0) {
+                        fb->top_btn_held = false;
+                    }
+                }
+                if (ev->value != 1) {
                     continue;
                 }
                 if (page_event) {

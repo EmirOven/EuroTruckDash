@@ -18,9 +18,11 @@ import time
 from pathlib import Path
 
 MAGIC = b"ETDT"
+JOB_MAGIC = b"ETDJ"
 VERSION = 1
 DEFAULT_PORT = 25555
 PACKET_FMT = "<4sBBbBHHHHHHHHIiiIfffI"  # 56 bytes (matches src/telemetry.h)
+JOB_PACKET_FMT = "<4sBBBBIIIII32s32s32s16s"  # 140 bytes (matches src/telemetry.h)
 
 TEL_FLAG_BLINKER_LEFT  = 1 << 0
 TEL_FLAG_BLINKER_RIGHT = 1 << 1
@@ -52,6 +54,14 @@ NAV_ROUNDABOUT_4 = 11
 NAV_ROUNDABOUT_5 = 12
 NAV_ROUNDABOUT_6 = 13
 
+ETS2_CTX_NONE    = 0
+ETS2_CTX_REFUEL  = 1
+ETS2_CTX_SLEEP   = 2
+ETS2_CTX_SERVICE = 3
+ETS2_CTX_FERRY   = 4
+ETS2_CTX_DELIVER = 5
+ETS2_CTX_JOB     = 6
+
 
 def pack_telemetry(
     *,
@@ -73,6 +83,7 @@ def pack_telemetry(
     truck_x: float = 0.0,
     truck_z: float = 0.0,
     heading_deg: float = 0.0,
+    context_action: int = ETS2_CTX_NONE,
 ) -> bytes:
     return struct.pack(
         PACKET_FMT,
@@ -96,11 +107,50 @@ def pack_telemetry(
         float(truck_x),
         float(truck_z),
         float(heading_deg),
-        0,
+        int(context_action) & 0xFFFFFFFF,
     )
 
 
-def run_demo(sock: socket.socket, addr: tuple[str, int], hz: float) -> None:
+def _cstr(s: str, n: int) -> bytes:
+    b = s.encode("ascii", errors="ignore")[: n - 1]
+    return b + b"\x00" * (n - len(b))
+
+
+def pack_job(
+    *,
+    active: bool = False,
+    cargo: str = "",
+    source: str = "",
+    dest: str = "",
+    market: str = "",
+    income: int = 0,
+    mass_kg: int = 0,
+    planned_km: int = 0,
+    remaining_km: int = 0,
+    deadline_min: int = 0xFFFFFFFF,
+    cargo_damage_pct: int = 0,
+) -> bytes:
+    return struct.pack(
+        JOB_PACKET_FMT,
+        JOB_MAGIC,
+        VERSION,
+        1 if active else 0,
+        max(0, min(100, int(cargo_damage_pct))),
+        0,
+        max(0, int(income)),
+        max(0, int(mass_kg)),
+        max(0, int(planned_km)),
+        max(0, int(remaining_km)),
+        max(0, int(deadline_min)) & 0xFFFFFFFF,
+        _cstr(cargo, 32),
+        _cstr(source, 32),
+        _cstr(dest, 32),
+        _cstr(market, 16),
+    )
+
+
+def run_demo(sock: socket.socket, addr: tuple[str, int], hz: float,
+             demo_popups: bool = False) -> None:
     print(f"[demo] streaming live telemetry to {addr[0]}:{addr[1]} at {hz:.0f} Hz (Ctrl+C to stop)")
     maneuvers = [
         (NAV_SLIGHT_RIGHT, "SLIGHT RIGHT"),
@@ -112,9 +162,27 @@ def run_demo(sock: socket.socket, addr: tuple[str, int], hz: float) -> None:
         (NAV_LEFT, "LEFT"),
     ]
     t0 = time.monotonic()
+    last_job_send = -10.0
     interval = 1.0 / hz
     while True:
         t = time.monotonic() - t0
+        if t - last_job_send >= 1.0:
+            last_job_send = t
+            rem_km = max(0, int(412 - t * 0.4))
+            job_pkt = pack_job(
+                active=True,
+                cargo="ELECTRONICS",
+                source="BERLIN / STOKES",
+                dest="PRAGUE / TRADEAUX",
+                market="FREIGHT",
+                income=18450,
+                mass_kg=18500,
+                planned_km=660,
+                remaining_km=rem_km,
+                deadline_min=max(0, 520 - int(t * 2)),
+                cargo_damage_pct=0,
+            )
+            sock.sendto(job_pkt, addr)
         speed = int(45 + 40 * (0.5 + 0.5 * math.sin(t * 0.45)))
         gear = max(1, min(12, 1 + speed // 8))
         rpm = int(950 + (speed % 8) * 140 + (t * 25) % 90)
@@ -137,6 +205,16 @@ def run_demo(sock: socket.socket, addr: tuple[str, int], hz: float) -> None:
         if int(t) % 15 < 3:
             flags |= TEL_FLAG_RETARDER
 
+        ctx_action = ETS2_CTX_NONE
+        if demo_popups:
+            phase = int(t) % 18
+            if 2 <= phase < 6:
+                ctx_action = ETS2_CTX_REFUEL
+            elif 8 <= phase < 12:
+                ctx_action = ETS2_CTX_SLEEP
+            elif 14 <= phase < 18:
+                ctx_action = ETS2_CTX_SERVICE
+
         pkt = pack_telemetry(
             speed_kmh=speed,
             rpm=rpm,
@@ -156,6 +234,7 @@ def run_demo(sock: socket.socket, addr: tuple[str, int], hz: float) -> None:
             truck_x=math.sin(t * 0.05) * 1000.0,
             truck_z=math.cos(t * 0.05) * 1000.0,
             heading_deg=(t * 10.0) % 360.0,
+            context_action=ctx_action,
         )
         sock.sendto(pkt, addr)
         time.sleep(interval)
@@ -180,6 +259,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="UDP port (default: 25555)")
     ap.add_argument("--hz", type=float, default=20.0, help="Send rate in Hz (default: 20)")
     ap.add_argument("--demo", action="store_true", help="Send animated demo telemetry")
+    ap.add_argument("--demo-popups", action="store_true",
+                    help="With --demo, cycle REFUEL/SLEEP/SERVICE popups")
     ap.add_argument("--shm", default="/dev/shm/SCSTelemetry", help="SCS shared memory path")
     args = ap.parse_args()
 
@@ -187,7 +268,7 @@ def main() -> int:
     addr = (args.host, args.port)
     try:
         if args.demo:
-            run_demo(sock, addr, args.hz)
+            run_demo(sock, addr, args.hz, demo_popups=args.demo_popups)
         else:
             run_shm(sock, addr, args.shm, args.hz)
     except KeyboardInterrupt:

@@ -141,7 +141,40 @@ typedef struct {
     float heading_deg;
     int nav_maneuver;
     uint32_t nav_dist_m;
+    /* Job info (page 3 of right telemetry panel) */
+    bool job_active;
+    uint8_t job_damage_pct;
+    uint32_t job_income;
+    uint32_t job_mass_kg;
+    uint32_t job_planned_km;
+    uint32_t job_remaining_km;
+    uint32_t job_deadline_min; /* 0xFFFFFFFF = unknown */
+    char job_cargo[32];
+    char job_source[32];
+    char job_dest[32];
+    char job_market[16];
+    /* Contextual optional actions (refuel, sleep, service, etc.) */
+    uint32_t context_action;
+    uint32_t dismissed_ctx;
 } telemetry_t;
+
+static void apply_job_packet(telemetry_t *tel, const telemetry_job_packet_t *pkt) {
+    tel->job_active       = (pkt->active != 0);
+    tel->job_damage_pct   = pkt->cargo_damage_pct <= 100 ? pkt->cargo_damage_pct : 0;
+    tel->job_income       = pkt->income;
+    tel->job_mass_kg      = pkt->mass_kg;
+    tel->job_planned_km   = pkt->planned_km;
+    tel->job_remaining_km = pkt->remaining_km;
+    tel->job_deadline_min = pkt->deadline_min;
+    memcpy(tel->job_cargo, pkt->cargo, sizeof(tel->job_cargo));
+    tel->job_cargo[sizeof(tel->job_cargo) - 1] = '\0';
+    memcpy(tel->job_source, pkt->source, sizeof(tel->job_source));
+    tel->job_source[sizeof(tel->job_source) - 1] = '\0';
+    memcpy(tel->job_dest, pkt->dest, sizeof(tel->job_dest));
+    tel->job_dest[sizeof(tel->job_dest) - 1] = '\0';
+    memcpy(tel->job_market, pkt->market, sizeof(tel->job_market));
+    tel->job_market[sizeof(tel->job_market) - 1] = '\0';
+}
 
 static void apply_telemetry_packet(telemetry_t *tel, const telemetry_packet_t *pkt) {
     tel->connected        = true;
@@ -201,6 +234,7 @@ static void apply_telemetry_packet(telemetry_t *tel, const telemetry_packet_t *p
     tel->heading_deg  = pkt->heading_deg;
     tel->nav_maneuver = (int)pkt->nav_maneuver;
     tel->nav_dist_m   = pkt->nav_dist_m;
+    tel->context_action = pkt->context_action;
 }
 
 typedef struct {
@@ -1168,7 +1202,7 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
                            1.5f, g_theme->text_pri);
     }
 
-    /* Right panel: borderless scrollable 2-page telemetry (0 = lights, 1 = drive info) */
+    /* Right panel: borderless scrollable 3-page telemetry (0=lights, 1=drive, 2=job) */
     SDL_FRect info_rc = { info_x, body_y, info_w, body_h };
     set_color(r, g_theme->surface);
     SDL_RenderFillRect(r, &info_rc);
@@ -1257,7 +1291,7 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
             default: break;
             }
         }
-    } else {
+    } else if (tel_page == 1) {
         /* Page 2: Borderless drive info list */
         float pad_y = 20.0f;
         float rrow_h = (inner_h - pad_y * 2.0f) / 5.0f;
@@ -1286,15 +1320,66 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
             draw_text_left(r, labels[i], info_x + 20.0f, cy, 1.5f, g_theme->text_muted);
             draw_text_right(r, vals[i], info_x + info_w - 20.0f, cy, 1.75f, g_theme->text_pri);
         }
+    } else {
+        /* Page 3: Borderless job info */
+        if (!tel->job_active) {
+            draw_text_centered(r, "NO ACTIVE JOB",
+                               info_x + info_w * 0.5f, body_y + inner_h * 0.45f,
+                               1.75f, g_theme->text_muted);
+            draw_text_centered(r, "AWAITING DISPATCH",
+                               info_x + info_w * 0.5f, body_y + inner_h * 0.57f,
+                               1.25f, g_theme->border);
+        } else {
+            float pad_y = 14.0f;
+            float rrow_h = (inner_h - pad_y * 2.0f) / 6.0f;
+            const char *labels[6] = { "CARGO", "FROM", "TO", "MASS", "LEFT", "PAY" };
+            char vals[6][40];
+            snprintf(vals[0], sizeof(vals[0]), "%s",
+                     tel->job_cargo[0] ? tel->job_cargo : "--");
+            snprintf(vals[1], sizeof(vals[1]), "%s",
+                     tel->job_source[0] ? tel->job_source : "--");
+            snprintf(vals[2], sizeof(vals[2]), "%s",
+                     tel->job_dest[0] ? tel->job_dest : "--");
+            if (tel->job_damage_pct > 0) {
+                snprintf(vals[3], sizeof(vals[3]), "%.1fT  %u%%",
+                         (float)tel->job_mass_kg / 1000.0f,
+                         (unsigned)tel->job_damage_pct);
+            } else {
+                snprintf(vals[3], sizeof(vals[3]), "%.1f T",
+                         (float)tel->job_mass_kg / 1000.0f);
+            }
+            if (tel->job_deadline_min != 0xFFFFFFFFu) {
+                unsigned h_rem = tel->job_deadline_min / 60u;
+                unsigned m_rem = tel->job_deadline_min % 60u;
+                snprintf(vals[4], sizeof(vals[4]), "%u KM %02u:%02u",
+                         (unsigned)tel->job_remaining_km, h_rem, m_rem);
+            } else {
+                snprintf(vals[4], sizeof(vals[4]), "%u KM",
+                         (unsigned)tel->job_remaining_km);
+            }
+            snprintf(vals[5], sizeof(vals[5]), "%u EUR", (unsigned)tel->job_income);
+
+            for (int i = 0; i < 6; i++) {
+                float cy = body_y + pad_y + ((float)i + 0.5f) * rrow_h;
+                SDL_Color vc = g_theme->text_pri;
+                if (i == 3 && tel->job_damage_pct > 0) {
+                    vc = g_theme->accent_amb;
+                } else if (i == 5) {
+                    vc = g_theme->accent_grn;
+                }
+                draw_text_left(r, labels[i], info_x + 14.0f, cy, 1.25f, g_theme->text_muted);
+                draw_text_right(r, vals[i], info_x + info_w - 14.0f, cy, 1.25f, vc);
+            }
+        }
     }
 
     /* Tiny minimal page dots at bottom of right panel */
     float dot_y = body_y + body_h - dots_h * 0.5f;
     float mid_x = info_x + info_w * 0.5f;
-    draw_filled_circle(r, mid_x - 10.0f, dot_y, 3.5f,
-                       tel_page == 0 ? g_theme->text_pri : g_theme->border);
-    draw_filled_circle(r, mid_x + 10.0f, dot_y, 3.5f,
-                       tel_page == 1 ? g_theme->text_pri : g_theme->border);
+    for (int d = 0; d < 3; d++) {
+        draw_filled_circle(r, mid_x + (float)(d - 1) * 16.0f, dot_y, 3.5f,
+                           tel_page == d ? g_theme->text_pri : g_theme->border);
+    }
 
     /* Only outer structural 1px dividers (no cell borders inside telemetry panel) */
     set_color(r, g_theme->border);
@@ -1787,15 +1872,102 @@ static void print_usage(const char *prog) {
            prog);
 }
 
+static void sync_ets2_context_popup(telemetry_t *tel, prompt_modal_t *pm,
+                                    const touch_kbd_t *kbd) {
+    if (tel->context_action == ETS2_CTX_NONE) {
+        tel->dismissed_ctx = ETS2_CTX_NONE;
+        if (pm->active && pm->kind == PROMPT_ETS2_ACTION) {
+            prompt_close(pm);
+        }
+        return;
+    }
+    if (pm->active || (kbd && kbd->active) || tel->context_action == tel->dismissed_ctx) {
+        return;
+    }
+    switch (tel->context_action) {
+    case ETS2_CTX_REFUEL:
+        prompt_open(pm, PROMPT_ETS2_ACTION, "FUEL STATION", "HOLD TO REFUEL",
+                    "REFUEL", false, NULL, false, "DISMISS", false);
+        break;
+    case ETS2_CTX_SLEEP:
+        prompt_open(pm, PROMPT_ETS2_ACTION, "REST STOP", "STOP TO SLEEP?",
+                    "SLEEP", false, NULL, false, "DISMISS", false);
+        break;
+    case ETS2_CTX_SERVICE:
+        prompt_open(pm, PROMPT_ETS2_ACTION, "SERVICE STATION", "OPEN REPAIR?",
+                    "SERVICE", false, NULL, false, "DISMISS", false);
+        break;
+    case ETS2_CTX_FERRY:
+        prompt_open(pm, PROMPT_ETS2_ACTION, "FERRY PORT", "BOARD FERRY?",
+                    "BOARD", false, NULL, false, "DISMISS", false);
+        break;
+    case ETS2_CTX_DELIVER:
+        prompt_open(pm, PROMPT_ETS2_ACTION, "DELIVERY ZONE", "UNLOAD CARGO?",
+                    "DELIVER", false, NULL, false, "DISMISS", false);
+        break;
+    case ETS2_CTX_JOB:
+        prompt_open(pm, PROMPT_ETS2_ACTION, "COMPANY", "OPEN JOB MENU?",
+                    "OPEN", false, NULL, false, "DISMISS", false);
+        break;
+    default:
+        break;
+    }
+}
+
+static void open_ferry_list_modal(prompt_modal_t *pm, int initial_sel) {
+    static const char *const default_names[] = {
+        "DOVER", "CALAIS", "NEWCASTLE", "IJMUIDEN", "ROTTERDAM", "HARWICH"
+    };
+    static const char *const default_meta[] = {
+        "580 EUR", "580 EUR", "1050 EUR", "1050 EUR", "890 EUR", "790 EUR"
+    };
+    prompt_open_list(pm, PROMPT_FERRY_LIST, "FERRY DESTINATIONS",
+                     default_names, default_meta, 6, initial_sel);
+}
+
 static void handle_prompt_slot(prompt_modal_t *pm, int slot,
                                bool *usb_enabled, hid_gamepad_t *gp,
                                const char *hid_path, bt_hid_t *bt,
                                bool *do_poweroff, bool *quit,
                                bool is_fbdev) {
+    static int ferry_last_sel = 0;
+    static char ferry_sel_label[64] = "";
     if (!pm->active || slot < 0 || slot > 2 || !pm->opts[slot]) {
         return;
     }
     prompt_kind_t kind = pm->kind;
+
+    /* In-place UP/DOWN scrolling for ferry destination list */
+    if (kind == PROMPT_FERRY_LIST) {
+        if (slot == 0) {
+            if (pm->list_sel > 0) {
+                pm->list_sel--;
+            }
+            return;
+        }
+        if (slot == 2) {
+            if (pm->list_sel + 1 < pm->list_count) {
+                pm->list_sel++;
+            }
+            return;
+        }
+        /* slot 1 = OK -> open confirmation modal */
+        ferry_last_sel = pm->list_sel;
+        if (pm->list_meta[ferry_last_sel][0] != '\0') {
+            snprintf(ferry_sel_label, sizeof(ferry_sel_label), "%s  %s",
+                     pm->list_items[ferry_last_sel],
+                     pm->list_meta[ferry_last_sel]);
+        } else {
+            snprintf(ferry_sel_label, sizeof(ferry_sel_label), "%s",
+                     pm->list_items[ferry_last_sel]);
+        }
+        prompt_open(pm, PROMPT_FERRY_CONFIRM, "BOARD FERRY?", ferry_sel_label,
+                    "CONFIRM", false, NULL, false, "BACK", false);
+        return;
+    }
+
+    bool is_ferry_entry = (kind == PROMPT_ETS2_ACTION &&
+                           strcmp(pm->title, "FERRY PORT") == 0);
     prompt_close(pm);
 
     switch (kind) {
@@ -1843,6 +2015,26 @@ static void handle_prompt_slot(prompt_modal_t *pm, int slot,
                 *usb_enabled = true;
             }
             (void)is_fbdev;
+        }
+        break;
+    case PROMPT_ETS2_ACTION:
+        if (slot == 0) {
+            if (is_ferry_entry) {
+                open_ferry_list_modal(pm, 0);
+            } else {
+                hid_gamepad_set_button(gp, ETS2_CTX_HID_BUTTON, true);
+                SDL_Delay(50);
+                hid_gamepad_set_button(gp, ETS2_CTX_HID_BUTTON, false);
+            }
+        }
+        break;
+    case PROMPT_FERRY_CONFIRM:
+        if (slot == 0) {
+            hid_gamepad_set_button(gp, ETS2_CTX_HID_BUTTON, true);
+            SDL_Delay(50);
+            hid_gamepad_set_button(gp, ETS2_CTX_HID_BUTTON, false);
+        } else if (slot == 2) {
+            open_ferry_list_modal(pm, ferry_last_sel);
         }
         break;
     default:
@@ -1975,6 +2167,8 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     bool tel_drag_tracking = false;
     bool tel_drag_swiped = false;
     float tel_drag_start_x = 0.0f;
+    bool refuel_held = false;
+    bool pm_touch_slot0 = false;
     bool do_poweroff = false;
     int pending_rot = -1;
     Uint64 last_accel_ms = 0;
@@ -1988,7 +2182,9 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
 
     while (!act.quit && !g_stop) {
         telemetry_packet_t pkt;
-        if (telemetry_rx_poll(&tel_rx, &pkt)) {
+        telemetry_job_packet_t jpkt;
+        int rx_mask = telemetry_rx_poll(&tel_rx, &pkt, &jpkt);
+        if (rx_mask & 1) {
             apply_telemetry_packet(&tel, &pkt);
             if (map.route_count >= 3) {
                 int local_nav = NAV_NONE;
@@ -1998,6 +2194,14 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                 tel.nav_maneuver = local_nav;
                 tel.nav_dist_m = local_dist;
             }
+            if (tel.context_action == ETS2_CTX_NONE &&
+                map.poi_count > 0 && tel.speed_kmh < 5) {
+                tel.context_action = map_find_nearby_poi(&map, tel.truck_x, tel.truck_z, 20.0f);
+            }
+            sync_ets2_context_popup(&tel, &pm, &kbd);
+        }
+        if (rx_mask & 2) {
+            apply_job_packet(&tel, &jpkt);
         }
 
         if (g_reload) {
@@ -2052,8 +2256,17 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
         if (fbdev_poll_menu_keys(&fb, &next_page, &vol_ev)) {
             if (pm.active) {
                 if (next_page >= 0) {
-                    handle_prompt_slot(&pm, next_page, &usb_enabled, &gp, hid_path,
-                                       &bt, &do_poweroff, &act.quit, true);
+                    if (pm.kind == PROMPT_ETS2_ACTION &&
+                        tel.context_action == ETS2_CTX_REFUEL &&
+                        next_page == 0) {
+                        /* Hold-to-fill: handled continuously via fb.top_btn_held below */
+                    } else {
+                        if (pm.kind == PROMPT_ETS2_ACTION) {
+                            tel.dismissed_ctx = tel.context_action;
+                        }
+                        handle_prompt_slot(&pm, next_page, &usb_enabled, &gp, hid_path,
+                                           &bt, &do_poweroff, &act.quit, true);
+                    }
                 }
             } else if (!kbd.active) {
                 if (next_page >= 0 && next_page != (int)page) {
@@ -2102,15 +2315,26 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                     for (int i = 0; i < 3; i++) {
                         pm.opt_pressed[i] = (i == slot);
                     }
+                    pm_touch_slot0 = (slot == 0);
                 } else if (prev_pm_s0) {
+                    pm_touch_slot0 = false;
                     for (int i = 0; i < 3; i++) {
                         pm.opt_pressed[i] = false;
                     }
                     if (pm_down_slot >= 0) {
                         int chosen = pm_down_slot;
                         pm_down_slot = -1;
-                        handle_prompt_slot(&pm, chosen, &usb_enabled, &gp, hid_path,
-                                           &bt, &do_poweroff, &act.quit, true);
+                        if (pm.kind == PROMPT_ETS2_ACTION &&
+                            tel.context_action == ETS2_CTX_REFUEL &&
+                            chosen == 0) {
+                            /* Keep popup open after releasing REFUEL so user can top up again */
+                        } else {
+                            if (pm.kind == PROMPT_ETS2_ACTION) {
+                                tel.dismissed_ctx = tel.context_action;
+                            }
+                            handle_prompt_slot(&pm, chosen, &usb_enabled, &gp, hid_path,
+                                               &bt, &do_poweroff, &act.quit, true);
+                        }
                     }
                 }
                 prev_pm_s0 = s0;
@@ -2155,17 +2379,17 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                         tel_drag_start_x = s0_lx;
                     } else if (s0_active && tel_drag_tracking && !tel_drag_swiped) {
                         float dx = s0_lx - tel_drag_start_x;
-                        if (dx < -32.0f && tel_page == 0) {
-                            tel_page = 1;
+                        if (dx < -32.0f && tel_page < 2) {
+                            tel_page++;
                             tel_drag_swiped = true;
-                        } else if (dx > 32.0f && tel_page == 1) {
-                            tel_page = 0;
+                        } else if (dx > 32.0f && tel_page > 0) {
+                            tel_page--;
                             tel_drag_swiped = true;
                         }
                     } else if (!s0_active && prev_tel_s0 && tel_drag_tracking) {
                         if (!tel_drag_swiped) {
-                            /* Quick tap on right panel toggles page 0 <-> 1 */
-                            tel_page = (tel_page == 0) ? 1 : 0;
+                            /* Quick tap on right panel cycles pages 0 -> 1 -> 2 -> 0 */
+                            tel_page = (tel_page + 1) % 3;
                         }
                         tel_drag_tracking = false;
                         tel_drag_swiped = false;
@@ -2312,6 +2536,20 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                     }
                 }
             }
+        }
+
+        /* Continuous hold-to-fill state for ETS2_CTX_REFUEL */
+        bool want_refuel = (pm.active &&
+                            pm.kind == PROMPT_ETS2_ACTION &&
+                            tel.context_action == ETS2_CTX_REFUEL &&
+                            (fb.top_btn_held || pm_touch_slot0));
+        if (want_refuel != refuel_held) {
+            refuel_held = want_refuel;
+            hid_gamepad_set_button(&gp, ETS2_CTX_HID_BUTTON, refuel_held);
+        }
+        if (pm.active && pm.kind == PROMPT_ETS2_ACTION &&
+            tel.context_action == ETS2_CTX_REFUEL) {
+            pm.opt_pressed[0] = refuel_held;
         }
 
         if (act.tap_usb) {
@@ -2587,7 +2825,9 @@ int main(int argc, char **argv) {
 
     while (!act.quit) {
         telemetry_packet_t pkt;
-        if (telemetry_rx_poll(&tel_rx, &pkt)) {
+        telemetry_job_packet_t jpkt;
+        int rx_mask = telemetry_rx_poll(&tel_rx, &pkt, &jpkt);
+        if (rx_mask & 1) {
             apply_telemetry_packet(&tel, &pkt);
             if (map.route_count >= 3) {
                 int local_nav = NAV_NONE;
@@ -2597,6 +2837,14 @@ int main(int argc, char **argv) {
                 tel.nav_maneuver = local_nav;
                 tel.nav_dist_m = local_dist;
             }
+            if (tel.context_action == ETS2_CTX_NONE &&
+                map.poi_count > 0 && tel.speed_kmh < 5) {
+                tel.context_action = map_find_nearby_poi(&map, tel.truck_x, tel.truck_z, 20.0f);
+            }
+            sync_ets2_context_popup(&tel, &pm, &kbd);
+        }
+        if (rx_mask & 2) {
+            apply_job_packet(&tel, &jpkt);
         }
 
         if (pager.animating && (float)(SDL_GetTicks() - pager.anim_start_ms) >= SLIDE_ANIM_MS) {
@@ -2657,6 +2905,9 @@ int main(int argc, char **argv) {
                         bool on_left = sidebar_on_left(rotation);
                         int slot = prompt_hit_test(&pm, logical_w, logical_h, on_left, lx, ly);
                         if (slot >= 0) {
+                            if (pm.kind == PROMPT_ETS2_ACTION) {
+                                tel.dismissed_ctx = tel.context_action;
+                            }
                             handle_prompt_slot(&pm, slot, &usb_enabled, &gp, hid_path,
                                                &bt, &dummy_poweroff, &act.quit, false);
                         }
@@ -2676,7 +2927,7 @@ int main(int argc, char **argv) {
                             float ox = content_x(rotation);
                             float cw = content_width(logical_w);
                             if (lx >= ox + cw * 0.58f && ly >= TOP_BAR_H) {
-                                tel_page = (tel_page == 0) ? 1 : 0;
+                                tel_page = (tel_page + 1) % 3;
                                 break;
                             }
                         }
@@ -2755,14 +3006,23 @@ int main(int argc, char **argv) {
                 }
                 if (pm.active) {
                     if (e.key.key == SDLK_ESCAPE) {
+                        if (pm.kind == PROMPT_ETS2_ACTION) {
+                            tel.dismissed_ctx = tel.context_action;
+                        }
                         prompt_close(&pm);
                     } else if (e.key.key == SDLK_1) {
+                        if (pm.kind == PROMPT_ETS2_ACTION) {
+                            tel.dismissed_ctx = tel.context_action;
+                        }
                         handle_prompt_slot(&pm, 0, &usb_enabled, &gp, hid_path,
                                            &bt, &dummy_poweroff, &act.quit, false);
                     } else if (e.key.key == SDLK_2) {
                         handle_prompt_slot(&pm, 1, &usb_enabled, &gp, hid_path,
                                            &bt, &dummy_poweroff, &act.quit, false);
                     } else if (e.key.key == SDLK_3) {
+                        if (pm.kind == PROMPT_ETS2_ACTION) {
+                            tel.dismissed_ctx = tel.context_action;
+                        }
                         handle_prompt_slot(&pm, 2, &usb_enabled, &gp, hid_path,
                                            &bt, &dummy_poweroff, &act.quit, false);
                     }
@@ -2783,9 +3043,9 @@ int main(int argc, char **argv) {
                     release_all_buttons(grid, settings, NULL, &gp);
                     page = PAGE_SETTINGS;
                 } else if (e.key.key == SDLK_LEFT && page == PAGE_DASHBOARD) {
-                    tel_page = 0;
+                    if (tel_page > 0) tel_page--;
                 } else if (e.key.key == SDLK_RIGHT && page == PAGE_DASHBOARD) {
-                    tel_page = 1;
+                    if (tel_page < 2) tel_page++;
                 } else if (e.key.key == SDLK_LEFT && page == PAGE_BUTTONS) {
                     pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp,
                                -1, content_width(logical_w));

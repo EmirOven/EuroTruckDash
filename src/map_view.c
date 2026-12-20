@@ -47,10 +47,13 @@ void map_data_free(map_data_t *map) {
     }
     free(map->roads);
     free(map->route);
+    free(map->pois);
     map->roads = NULL;
     map->route = NULL;
+    map->pois = NULL;
     map->road_count = 0;
     map->route_count = 0;
+    map->poi_count = 0;
 }
 
 void map_data_load(map_data_t *map, const char *config_dir) {
@@ -110,7 +113,49 @@ void map_data_load(map_data_t *map, const char *config_dir) {
         }
         fclose(fp);
     }
+
+    /* Load pois.bin (optional: fuel/rest/service/ferry/company triggers) */
+    snprintf(path, sizeof(path), "%s/map/pois.bin", dir);
+    fp = fopen(path, "rb");
+    if (fp) {
+        uint8_t hdr[12];
+        if (fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr) &&
+            memcmp(hdr, "ETDP", 4) == 0) {
+            uint32_t ver = 0, cnt = 0;
+            memcpy(&ver, hdr + 4, 4);
+            memcpy(&cnt, hdr + 8, 4);
+            if (ver == 1 && cnt > 0 && cnt <= 100000u) {
+                map_poi_t *buf = (map_poi_t *)malloc((size_t)cnt * sizeof(map_poi_t));
+                if (buf && fread(buf, sizeof(map_poi_t), cnt, fp) == cnt) {
+                    map->pois = buf;
+                    map->poi_count = cnt;
+                    printf("[map] loaded %u POI(s) from %s\n", cnt, path);
+                } else {
+                    free(buf);
+                }
+            }
+        }
+        fclose(fp);
+    }
     fflush(stdout);
+}
+
+uint32_t map_find_nearby_poi(const map_data_t *map, float tx, float tz, float radius_m) {
+    if (!map || !map->pois || map->poi_count == 0 || radius_m <= 0.0f) {
+        return 0;
+    }
+    float best_d2 = radius_m * radius_m;
+    uint32_t best_kind = 0;
+    for (uint32_t i = 0; i < map->poi_count; i++) {
+        float dx = map->pois[i].x - tx;
+        float dz = map->pois[i].z - tz;
+        float d2 = dx * dx + dz * dz;
+        if (d2 <= best_d2) {
+            best_d2 = d2;
+            best_kind = (uint32_t)map->pois[i].kind;
+        }
+    }
+    return best_kind;
 }
 
 static float wrap_angle_deg(float a) {

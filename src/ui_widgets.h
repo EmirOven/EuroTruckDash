@@ -11,7 +11,12 @@ typedef enum {
     PROMPT_BT_DISCOVERABLE,
     PROMPT_CONFIRM_DISABLE_USB,
     PROMPT_CONFIRM_DISABLE_BT,
+    PROMPT_ETS2_ACTION,
+    PROMPT_FERRY_LIST,
+    PROMPT_FERRY_CONFIRM,
 } prompt_kind_t;
+
+#define PROMPT_MAX_LIST 16
 
 /*
  * Standard full-screen modal prompt:
@@ -27,7 +32,18 @@ typedef struct {
     const char *opts[3];
     bool opt_danger[3];
     bool opt_pressed[3];
+    /* Optional scrollable list rendered in the message half (e.g. ferry destinations) */
+    int list_count;
+    int list_sel;
+    char list_items[PROMPT_MAX_LIST][32];
+    char list_meta[PROMPT_MAX_LIST][20];
 } prompt_modal_t;
+
+void prompt_open_list(prompt_modal_t *pm, prompt_kind_t kind,
+                      const char *title,
+                      const char *const *items,
+                      const char *const *meta,
+                      int count, int initial_sel);
 
 void prompt_open(prompt_modal_t *pm, prompt_kind_t kind,
                  const char *title, const char *subtitle,

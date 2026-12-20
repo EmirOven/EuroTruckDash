@@ -37,6 +37,33 @@ void prompt_open(prompt_modal_t *pm, prompt_kind_t kind,
     pm->opts[2] = opt2; pm->opt_danger[2] = danger2;
 }
 
+void prompt_open_list(prompt_modal_t *pm, prompt_kind_t kind,
+                      const char *title,
+                      const char *const *items,
+                      const char *const *meta,
+                      int count, int initial_sel) {
+    memset(pm, 0, sizeof(*pm));
+    pm->active = true;
+    pm->kind = kind;
+    snprintf(pm->title, sizeof(pm->title), "%s", title ? title : "");
+    pm->opts[0] = "UP";
+    pm->opts[1] = "OK";
+    pm->opts[2] = "DOWN";
+    if (count > PROMPT_MAX_LIST) {
+        count = PROMPT_MAX_LIST;
+    }
+    pm->list_count = count;
+    for (int i = 0; i < count; i++) {
+        snprintf(pm->list_items[i], sizeof(pm->list_items[i]), "%s",
+                 (items && items[i]) ? items[i] : "");
+        snprintf(pm->list_meta[i], sizeof(pm->list_meta[i]), "%s",
+                 (meta && meta[i]) ? meta[i] : "");
+    }
+    if (initial_sel < 0) initial_sel = 0;
+    if (count > 0 && initial_sel >= count) initial_sel = count - 1;
+    pm->list_sel = initial_sel;
+}
+
 void prompt_close(prompt_modal_t *pm) {
     memset(pm, 0, sizeof(*pm));
 }
@@ -78,7 +105,47 @@ void prompt_render(SDL_Renderer *r, const prompt_modal_t *pm,
     SDL_RenderFillRect(r, &msg_rc);
 
     float mcx = msg_x + half_w * 0.5f;
-    if (pm->subtitle[0] != '\0') {
+    if (pm->list_count > 0) {
+        /* Scrollable destination list inside message half */
+        float hdr_h = 54.0f;
+        draw_txt_center(r, pm->title, mcx, hdr_h * 0.5f, 1.75f, text_pri);
+        set_c(r, border);
+        SDL_RenderLine(r, msg_x, hdr_h, msg_x + half_w, hdr_h);
+
+        int max_vis = 6;
+        int start = pm->list_sel - max_vis / 2;
+        if (start < 0) start = 0;
+        if (start + max_vis > pm->list_count) start = pm->list_count - max_vis;
+        if (start < 0) start = 0;
+        int vis = (pm->list_count < max_vis) ? pm->list_count : max_vis;
+        float row_h = ((float)h - hdr_h) / (float)max_vis;
+
+        for (int i = 0; i < vis; i++) {
+            int idx = start + i;
+            bool sel = (idx == pm->list_sel);
+            float ry = hdr_h + (float)i * row_h;
+            SDL_FRect row_rc = { msg_x, ry, half_w, row_h };
+            set_c(r, sel ? btn_pressed : bg);
+            SDL_RenderFillRect(r, &row_rc);
+
+            SDL_Color lcol = sel ? text_inv : text_pri;
+            SDL_Color mcol = sel ? text_inv : text_muted;
+            SDL_SetRenderScale(r, 1.5f, 1.5f);
+            set_c(r, lcol);
+            SDL_RenderDebugText(r, (msg_x + 14.0f) / 1.5f,
+                                (ry + row_h * 0.5f - 6.0f) / 1.5f, pm->list_items[idx]);
+            if (pm->list_meta[idx][0] != '\0') {
+                float mw = (float)strlen(pm->list_meta[idx]) * 8.0f * 1.25f;
+                SDL_SetRenderScale(r, 1.25f, 1.25f);
+                set_c(r, mcol);
+                SDL_RenderDebugText(r, (msg_x + half_w - 14.0f - mw) / 1.25f,
+                                    (ry + row_h * 0.5f - 5.0f) / 1.25f, pm->list_meta[idx]);
+            }
+            SDL_SetRenderScale(r, 1.0f, 1.0f);
+            set_c(r, border);
+            SDL_RenderLine(r, msg_x, ry + row_h, msg_x + half_w, ry + row_h);
+        }
+    } else if (pm->subtitle[0] != '\0') {
         draw_txt_center(r, pm->title, mcx, (float)h * 0.5f - 22.0f, 2.0f, text_pri);
         draw_txt_center(r, pm->subtitle, mcx, (float)h * 0.5f + 22.0f, 1.75f, text_muted);
     } else {

@@ -39,6 +39,7 @@ typedef struct {
     int key_fds[FBDEV_MAX_KEY_FDS];
     bool key_grabbed[FBDEV_MAX_KEY_FDS];
     int key_fd_count;
+    bool top_btn_held;
 } fbdev_backend_t;
 
 /*

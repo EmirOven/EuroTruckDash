@@ -54,29 +54,32 @@ void telemetry_rx_close(telemetry_rx_t *rx) {
     }
 }
 
-bool telemetry_rx_poll(telemetry_rx_t *rx, telemetry_packet_t *out) {
-    if (!rx || rx->sock_fd < 0 || !out) {
-        return false;
+int telemetry_rx_poll(telemetry_rx_t *rx, telemetry_packet_t *out_tel,
+                      telemetry_job_packet_t *out_job) {
+    if (!rx || rx->sock_fd < 0) {
+        return 0;
     }
 
-    telemetry_packet_t pkt;
-    bool got = false;
+    uint8_t buf[256];
+    int mask = 0;
 
     for (;;) {
-        ssize_t n = recv(rx->sock_fd, &pkt, sizeof(pkt), 0);
+        ssize_t n = recv(rx->sock_fd, buf, sizeof(buf), 0);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                break;
-            }
             break;
         }
-        if ((size_t)n == sizeof(pkt) &&
-            memcmp(pkt.magic, TELEMETRY_MAGIC, 4) == 0 &&
-            pkt.version == TELEMETRY_VERSION) {
-            *out = pkt;
-            got = true;
+        if (out_tel && (size_t)n == sizeof(telemetry_packet_t) &&
+            memcmp(buf, TELEMETRY_MAGIC, 4) == 0 &&
+            buf[4] == TELEMETRY_VERSION) {
+            memcpy(out_tel, buf, sizeof(telemetry_packet_t));
+            mask |= 1;
+        } else if (out_job && (size_t)n == sizeof(telemetry_job_packet_t) &&
+                   memcmp(buf, TELEMETRY_JOB_MAGIC, 4) == 0 &&
+                   buf[4] == TELEMETRY_VERSION) {
+            memcpy(out_job, buf, sizeof(telemetry_job_packet_t));
+            mask |= 2;
         }
     }
 
-    return got;
+    return mask;
 }
