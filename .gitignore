@@ -1,2 +1,6 @@
 eurotruck-dash
 *.o
+tools/
+__pycache__/
+*.pyc
+config/map/

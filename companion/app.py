@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QGridLayout,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QStatusBar,
     QVBoxLayout,
@@ -389,6 +391,9 @@ class CompanionWindow(QMainWindow):
         self.host_edit.setMaximumWidth(120)
         top.addWidget(self.host_edit)
 
+        map_btn = QPushButton("Map Export...")
+        map_btn.clicked.connect(self._open_map_export)
+        top.addWidget(map_btn)
         save_btn = QPushButton("Save")
         save_btn.clicked.connect(self._save)
         push_btn = QPushButton("Push to Phone")
@@ -598,6 +603,73 @@ class CompanionWindow(QMainWindow):
             b.color = col.name().lstrip("#").upper()
             self.color_btn.setText(f"#{b.color}")
             self._refresh_grid()
+
+    def _open_map_export(self) -> None:
+        try:
+            import map_exporter
+        except ImportError:
+            from companion import map_exporter
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export ETS2 Map & Ferry Data")
+        dlg.resize(560, 380)
+        lay = QVBoxLayout(dlg)
+
+        form = QFormLayout()
+        game_edit = QLineEdit(str(map_exporter.DEFAULT_GAME_DIR))
+        mod_edit = QLineEdit(str(map_exporter.DEFAULT_MOD_DIR))
+        push_chk = QCheckBox("Push to phone & hot-reload after export")
+        push_chk.setChecked(True)
+        form.addRow("ETS2 Dir:", game_edit)
+        form.addRow("Mod Dir:", mod_edit)
+        form.addRow("", push_chk)
+        lay.addLayout(form)
+
+        log_box = QPlainTextEdit()
+        log_box.setReadOnly(True)
+        lay.addWidget(log_box, 1)
+
+        btn_row = QHBoxLayout()
+        run_btn = QPushButton("Export Now")
+        run_btn.setObjectName("primaryBtn")
+        close_btn = QPushButton("Close")
+        btn_row.addStretch(1)
+        btn_row.addWidget(run_btn)
+        btn_row.addWidget(close_btn)
+        lay.addLayout(btn_row)
+
+        def _append(msg: str) -> None:
+            log_box.appendPlainText(msg)
+            QApplication.processEvents()
+
+        def _run() -> None:
+            run_btn.setEnabled(False)
+            log_box.clear()
+            try:
+                gdir = Path(game_edit.text().strip())
+                mdir = Path(mod_edit.text().strip())
+                out_dir = CONFIG_DIR / "map"
+                ports, conns = map_exporter.export_ferries(
+                    gdir, mdir if mdir.is_dir() else None, out_dir, log=_append
+                )
+                segs = map_exporter.export_roads(
+                    gdir, mdir if mdir.is_dir() else None, out_dir, log=_append
+                )
+                if push_chk.isChecked():
+                    host = self.host_edit.text().strip() or "wave2"
+                    map_exporter.push_map_to_device(out_dir, remote=host, log=_append)
+                self.status.showMessage(
+                    f"Exported {segs} roads & {conns} ferry routes across {ports} ports"
+                )
+            except Exception as exc:
+                _append(f"ERROR: {exc}")
+                QMessageBox.critical(dlg, "Export failed", str(exc))
+            finally:
+                run_btn.setEnabled(True)
+
+        run_btn.clicked.connect(_run)
+        close_btn.clicked.connect(dlg.close)
+        dlg.exec()
 
     def _save(self) -> bool:
         try:

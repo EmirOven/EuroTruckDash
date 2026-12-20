@@ -61,7 +61,7 @@ void map_data_load(map_data_t *map, const char *config_dir) {
         return;
     }
     memset(map, 0, sizeof(*map));
-    map->scale = 0.22f; /* default ~22 px per 100m */
+    map->scale = 0.75f; /* driving zoom: ~75 px per 100m */
 
     const char *dir = (config_dir && config_dir[0] != '\0') ? config_dir : "config";
     char path[384];
@@ -76,7 +76,7 @@ void map_data_load(map_data_t *map, const char *config_dir) {
             uint32_t ver = 0, cnt = 0;
             memcpy(&ver, hdr + 4, 4);
             memcpy(&cnt, hdr + 8, 4);
-            if (ver == 1 && cnt > 0 && cnt <= 200000u) {
+            if (ver == 1 && cnt > 0 && cnt <= 2000000u) {
                 map_segment_t *buf = (map_segment_t *)malloc((size_t)cnt * sizeof(map_segment_t));
                 if (buf && fread(buf, sizeof(map_segment_t), cnt, fp) == cnt) {
                     map->roads = buf;
@@ -269,6 +269,81 @@ static void world_to_screen(float wx, float wz,
     *sy = cy + ry * scale;
 }
 
+static void draw_poi_glyph(SDL_Renderer *r, uint8_t kind, float px, float py, SDL_Color col) {
+    /* Crisp 7x7 monochrome pixel icons rendered at 2px/pixel (14x14 px) */
+    static const uint8_t GLYPH_FUEL[7] = {
+        0b0111010,
+        0b1111101,
+        0b1000101,
+        0b1111101,
+        0b1111110,
+        0b1111100,
+        0b1111110,
+    };
+    static const uint8_t GLYPH_SLEEP[7] = {
+        0b0011100,
+        0b0110000,
+        0b1100000,
+        0b1100000,
+        0b1100000,
+        0b0110010,
+        0b0011100,
+    };
+    static const uint8_t GLYPH_SERVICE[7] = {
+        0b0010100,
+        0b0011100,
+        0b0001000,
+        0b0001000,
+        0b0001000,
+        0b0001000,
+        0b0011100,
+    };
+    static const uint8_t GLYPH_FERRY[7] = {
+        0b0001000,
+        0b0011100,
+        0b0001000,
+        0b0101010,
+        0b1001001,
+        0b0111110,
+        0b0011100,
+    };
+    static const uint8_t GLYPH_COMPANY[7] = {
+        0b0011100,
+        0b0111110,
+        0b1111111,
+        0b1011101,
+        0b1000001,
+        0b1000001,
+        0b1111111,
+    };
+
+    const uint8_t *rows = GLYPH_COMPANY;
+    if (kind == ETS2_CTX_REFUEL)       rows = GLYPH_FUEL;
+    else if (kind == ETS2_CTX_SLEEP)   rows = GLYPH_SLEEP;
+    else if (kind == ETS2_CTX_SERVICE) rows = GLYPH_SERVICE;
+    else if (kind == ETS2_CTX_FERRY)   rows = GLYPH_FERRY;
+
+    const float s = 2.0f;
+    float x0 = px - 3.5f * s;
+    float y0 = py - 3.5f * s;
+
+    /* Subtle dark backing for legibility over gray roads */
+    SDL_SetRenderDrawColor(r, 10, 10, 10, 220);
+    SDL_FRect bg = { x0 - 1.0f, y0 - 1.0f, 7.0f * s + 2.0f, 7.0f * s + 2.0f };
+    SDL_RenderFillRect(r, &bg);
+
+    set_col(r, col);
+    for (int ry = 0; ry < 7; ry++) {
+        uint8_t bits = rows[ry];
+        for (int rx = 0; rx < 7; rx++) {
+            if (bits & (1u << (6 - rx))) {
+                SDL_FRect p = { x0 + (float)rx * s, y0 + (float)ry * s, s, s };
+                SDL_RenderFillRect(r, &p);
+            }
+        }
+    }
+}
+
 void map_render(SDL_Renderer *r, const map_data_t *map,
                 SDL_FRect rect,
                 float truck_x, float truck_z, float heading_deg,
@@ -291,14 +366,28 @@ void map_render(SDL_Renderer *r, const map_data_t *map,
     float sin_h = sinf(rad);
     float scale = map->scale > 0.01f ? map->scale : 0.22f;
 
-    /* 1. Draw roads in light gray */
+    /* 1. Draw roads in light gray (fast world-space cull for 180k+ segments) */
+    float view_r = ((rect.w > rect.h ? rect.w : rect.h) / scale) * 0.85f + 650.0f;
+    float min_x = truck_x - view_r, max_x = truck_x + view_r;
+    float min_z = truck_z - view_r, max_z = truck_z + view_r;
     for (uint32_t i = 0; i < map->road_count; i++) {
+        const map_segment_t *sg = &map->roads[i];
+        if ((sg->x0 < min_x && sg->x1 < min_x) || (sg->x0 > max_x && sg->x1 > max_x) ||
+            (sg->z0 < min_z && sg->z1 < min_z) || (sg->z0 > max_z && sg->z1 > max_z)) {
+            continue;
+        }
         float x0, y0, x1, y1;
-        world_to_screen(map->roads[i].x0, map->roads[i].z0,
+        world_to_screen(sg->x0, sg->z0,
                         truck_x, truck_z, cos_h, sin_h, scale, cx, cy, &x0, &y0);
-        world_to_screen(map->roads[i].x1, map->roads[i].z1,
+        world_to_screen(sg->x1, sg->z1,
                         truck_x, truck_z, cos_h, sin_h, scale, cx, cy, &x1, &y1);
-        draw_thick_seg(r, x0, y0, x1, y1, 4.0f, road_col);
+        if ((x0 < rect.x - 10.0f && x1 < rect.x - 10.0f) ||
+            (x0 > rect.x + rect.w + 10.0f && x1 > rect.x + rect.w + 10.0f) ||
+            (y0 < rect.y - 10.0f && y1 < rect.y - 10.0f) ||
+            (y0 > rect.y + rect.h + 10.0f && y1 > rect.y + rect.h + 10.0f)) {
+            continue;
+        }
+        draw_thick_seg(r, x0, y0, x1, y1, 6.5f, road_col);
     }
 
     /* 2. Draw active GPS route in blue on top */
@@ -309,8 +398,48 @@ void map_render(SDL_Renderer *r, const map_data_t *map,
                             truck_x, truck_z, cos_h, sin_h, scale, cx, cy, &x0, &y0);
             world_to_screen(map->route[i + 1].x, map->route[i + 1].z,
                             truck_x, truck_z, cos_h, sin_h, scale, cx, cy, &x1, &y1);
-            draw_thick_seg(r, x0, y0, x1, y1, 6.0f, route_col);
+            draw_thick_seg(r, x0, y0, x1, y1, 8.5f, route_col);
         }
+    }
+
+    /* 2b. Draw nearby POIs with 14x14 icons; place overlapping icons side-by-side */
+    struct { float x, y; } placed[64];
+    int placed_n = 0;
+    for (uint32_t i = 0; i < map->poi_count && placed_n < 64; i++) {
+        const map_poi_t *p = &map->pois[i];
+        if (p->x < min_x || p->x > max_x || p->z < min_z || p->z > max_z) {
+            continue;
+        }
+        float px, py;
+        world_to_screen(p->x, p->z, truck_x, truck_z, cos_h, sin_h, scale, cx, cy, &px, &py);
+        if (px < rect.x - 10.0f || px > rect.x + rect.w + 10.0f ||
+            py < rect.y - 10.0f || py > rect.y + rect.h + 10.0f) {
+            continue;
+        }
+        /* Shift overlapping icons side-by-side */
+        for (int attempt = 0; attempt < 6; attempt++) {
+            bool hit = false;
+            for (int j = 0; j < placed_n; j++) {
+                if (fabsf(px - placed[j].x) < 16.0f && fabsf(py - placed[j].y) < 16.0f) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) break;
+            px += 17.0f;
+        }
+        placed[placed_n].x = px;
+        placed[placed_n].y = py;
+        placed_n++;
+
+        SDL_Color pc = { 160, 160, 160, 255 };
+        if (p->kind == ETS2_CTX_REFUEL)       pc = (SDL_Color){ 245, 158,  11, 255 };
+        else if (p->kind == ETS2_CTX_SLEEP)   pc = (SDL_Color){  96, 165, 250, 255 };
+        else if (p->kind == ETS2_CTX_SERVICE) pc = (SDL_Color){ 239,  68,  68, 255 };
+        else if (p->kind == ETS2_CTX_FERRY)   pc = (SDL_Color){  34, 211, 238, 255 };
+        else if (p->kind == ETS2_CTX_JOB || p->kind == ETS2_CTX_DELIVER)
+            pc = (SDL_Color){ 34, 197, 94, 255 };
+        draw_poi_glyph(r, p->kind, px, py, pc);
     }
 
     /* 3. Draw truck navigation chevron pointing up */

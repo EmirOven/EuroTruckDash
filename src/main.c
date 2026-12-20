@@ -1914,15 +1914,62 @@ static void sync_ets2_context_popup(telemetry_t *tel, prompt_modal_t *pm,
     }
 }
 
-static void open_ferry_list_modal(prompt_modal_t *pm, int initial_sel) {
-    static const char *const default_names[] = {
-        "DOVER", "CALAIS", "NEWCASTLE", "IJMUIDEN", "ROTTERDAM", "HARWICH"
-    };
-    static const char *const default_meta[] = {
-        "580 EUR", "580 EUR", "1050 EUR", "1050 EUR", "890 EUR", "790 EUR"
-    };
+static void open_ferry_list_modal(prompt_modal_t *pm, const char *config_dir, int initial_sel) {
+    char path[384];
+    const char *dir = (config_dir && config_dir[0] != '\0') ? config_dir : "config";
+    snprintf(path, sizeof(path), "%s/map/ferries.conf", dir);
+
+    char names_buf[PROMPT_MAX_LIST][32];
+    char meta_buf[PROMPT_MAX_LIST][20];
+    const char *names[PROMPT_MAX_LIST];
+    const char *meta[PROMPT_MAX_LIST];
+    int count = 0;
+
+    FILE *fp = fopen(path, "r");
+    if (fp) {
+        char line[256];
+        while (count < PROMPT_MAX_LIST && fgets(line, sizeof(line), fp)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
+                continue;
+            }
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            /* src_id|src_name|dst_id|dst_name|price_eur|time_min|dist_km */
+            char *tok[7] = { 0 };
+            int nt = 0;
+            char *p = line;
+            while (nt < 7 && p) {
+                tok[nt++] = p;
+                char *bar = strchr(p, '|');
+                if (!bar) break;
+                *bar = '\0';
+                p = bar + 1;
+            }
+            if (nt >= 5 && tok[3][0] != '\0') {
+                snprintf(names_buf[count], sizeof(names_buf[count]), "%s", tok[3]);
+                snprintf(meta_buf[count], sizeof(meta_buf[count]), "%s EUR", tok[4]);
+                names[count] = names_buf[count];
+                meta[count] = meta_buf[count];
+                count++;
+            }
+        }
+        fclose(fp);
+    }
+
+    if (count == 0) {
+        static const char *const default_names[] = {
+            "DOVER", "CALAIS", "NEWCASTLE", "IJMUIDEN", "ROTTERDAM", "HARWICH"
+        };
+        static const char *const default_meta[] = {
+            "580 EUR", "580 EUR", "1050 EUR", "1050 EUR", "890 EUR", "790 EUR"
+        };
+        prompt_open_list(pm, PROMPT_FERRY_LIST, "FERRY DESTINATIONS",
+                         default_names, default_meta, 6, initial_sel);
+        return;
+    }
+
     prompt_open_list(pm, PROMPT_FERRY_LIST, "FERRY DESTINATIONS",
-                     default_names, default_meta, 6, initial_sel);
+                     names, meta, count, initial_sel);
 }
 
 static void handle_prompt_slot(prompt_modal_t *pm, int slot,
@@ -2020,7 +2067,7 @@ static void handle_prompt_slot(prompt_modal_t *pm, int slot,
     case PROMPT_ETS2_ACTION:
         if (slot == 0) {
             if (is_ferry_entry) {
-                open_ferry_list_modal(pm, 0);
+                open_ferry_list_modal(pm, "config", 0);
             } else {
                 hid_gamepad_set_button(gp, ETS2_CTX_HID_BUTTON, true);
                 SDL_Delay(50);
@@ -2034,7 +2081,7 @@ static void handle_prompt_slot(prompt_modal_t *pm, int slot,
             SDL_Delay(50);
             hid_gamepad_set_button(gp, ETS2_CTX_HID_BUTTON, false);
         } else if (slot == 2) {
-            open_ferry_list_modal(pm, ferry_last_sel);
+            open_ferry_list_modal(pm, "config", ferry_last_sel);
         }
         break;
     default:
@@ -2281,6 +2328,15 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                     int dir = (rotation == 270) ? vol_ev : -vol_ev;
                     pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp,
                                dir, content_width(logical_w));
+                } else if (vol_ev != 0 && page == PAGE_DASHBOARD) {
+                    int dir = (rotation == 270) ? vol_ev : -vol_ev;
+                    if (dir > 0) {
+                        map.scale *= 1.35f;
+                        if (map.scale > 4.0f) map.scale = 4.0f;
+                    } else {
+                        map.scale /= 1.35f;
+                        if (map.scale < 0.08f) map.scale = 0.08f;
+                    }
                 }
             }
         }
