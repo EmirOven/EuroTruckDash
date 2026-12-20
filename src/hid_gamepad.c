@@ -2,9 +2,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#define BT_HID_UDP_PORT 25556
 
 /*
  * Standard USB HID Joystick Report Descriptor (4-byte input report):
@@ -48,6 +52,20 @@ static bool send_report(hid_gamepad_t *gp) {
     report[2] = (uint8_t)gp->axis_x;
     report[3] = (uint8_t)gp->axis_y;
 
+    /* Always forward to local Bluetooth HID server if running (open lazily) */
+    if (gp->bt_udp_fd < 0) {
+        gp->bt_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    if (gp->bt_udp_fd >= 0) {
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(BT_HID_UDP_PORT);
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        (void)sendto(gp->bt_udp_fd, report, sizeof(report), MSG_DONTWAIT,
+                     (const struct sockaddr *)&dst, sizeof(dst));
+    }
+
     if (gp->dry_run || gp->fd < 0) {
         fprintf(stdout, "[HID dry-run] buttons=0x%04x x=%d y=%d\n",
                 gp->buttons, (int)gp->axis_x, (int)gp->axis_y);
@@ -72,6 +90,7 @@ static bool send_report(hid_gamepad_t *gp) {
 bool hid_gamepad_open(hid_gamepad_t *gp, const char *path) {
     memset(gp, 0, sizeof(*gp));
     gp->fd = -1;
+    gp->bt_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     gp->dry_run = true;
 
     const char *dev = (path && path[0] != '\0') ? path : "/dev/hidg0";
@@ -100,6 +119,7 @@ void hid_gamepad_close(hid_gamepad_t *gp) {
         close(gp->fd);
     }
     gp->fd = -1;
+    /* Keep gp->bt_udp_fd open so Bluetooth HID reports continue after closing /dev/hidg0 */
     gp->dry_run = true;
 }
 

@@ -1,8 +1,13 @@
+#include "bt_hid.h"
 #include "button_config.h"
 #include "fbdev_backend.h"
 #include "hid_gamepad.h"
+#include "map_view.h"
+#include "telemetry.h"
+#include "ui_widgets.h"
 
 #include <SDL3/SDL.h>
+#include <dirent.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -22,9 +27,9 @@
 #define SWIPE_THRESHOLD_PX 28.0f
 #define SLIDE_ANIM_MS      160.0f
 
-#define SETTINGS_BTN_COUNT   4 /* BLUETOOTH, THEME, EXIT, POWER OFF */
-#define SET_TOTAL_ROWS       5 /* USB HID + 4 interactive rows */
-#define MODAL_BTN_COUNT      2 /* CANCEL, SHUT DOWN */
+#define SETTINGS_BTN_COUNT   6 /* USB HID, BLUETOOTH, DEVICE NAME, THEME, EXIT, POWER OFF */
+#define SET_TOTAL_ROWS       6
+#define MODAL_BTN_COUNT      3 /* Aligned with top, middle, bottom face buttons */
 #define MAX_BUTTONS          GRID_BTN_COUNT
 
 #define SET_HEADER_H         56.0f
@@ -35,8 +40,8 @@
 #define ACTION_ROTATE        (-2)
 #define ACTION_THEME         (-3)
 #define ACTION_POWEROFF      (-4)
-#define ACTION_MODAL_CANCEL  (-5)
-#define ACTION_MODAL_CONFIRM (-6)
+#define ACTION_USB_TOGGLE    (-5)
+#define ACTION_DEVICE_NAME   (-6)
 #define ACTION_BLUETOOTH     (-7)
 
 typedef enum {
@@ -130,7 +135,73 @@ typedef struct {
     float avg_fuel;    /* L/100km, -1 = unknown */
     char eta[16];
     char rest_time[16];
+    /* Live position & turn-by-turn navigation (<= 3 km) */
+    float truck_x;
+    float truck_z;
+    float heading_deg;
+    int nav_maneuver;
+    uint32_t nav_dist_m;
 } telemetry_t;
+
+static void apply_telemetry_packet(telemetry_t *tel, const telemetry_packet_t *pkt) {
+    tel->connected        = true;
+    tel->speed_kmh        = (int)pkt->speed_kmh;
+    tel->rpm              = (int)pkt->rpm;
+    tel->rpm_max          = pkt->rpm_max > 0 ? (int)pkt->rpm_max : 2500;
+    tel->gear             = (int)pkt->gear;
+    tel->fuel_pct         = (pkt->fuel_pct <= 100) ? (int)pkt->fuel_pct : -1;
+    tel->cruise_speed_kmh = (int)pkt->cruise_speed_kmh;
+
+    if (pkt->game_time_min < 1440) {
+        snprintf(tel->game_time, sizeof(tel->game_time), "%02u:%02u",
+                 pkt->game_time_min / 60u, pkt->game_time_min % 60u);
+    } else {
+        snprintf(tel->game_time, sizeof(tel->game_time), "--:--");
+    }
+
+    if (pkt->eta_min != 0xFFFFu) {
+        snprintf(tel->eta, sizeof(tel->eta), "%u:%02u",
+                 pkt->eta_min / 60u, pkt->eta_min % 60u);
+    } else {
+        snprintf(tel->eta, sizeof(tel->eta), "--:--");
+    }
+
+    if (pkt->rest_min != 0xFFFFu) {
+        snprintf(tel->rest_time, sizeof(tel->rest_time), "%u:%02u",
+                 pkt->rest_min / 60u, pkt->rest_min % 60u);
+    } else {
+        snprintf(tel->rest_time, sizeof(tel->rest_time), "--:--");
+    }
+
+    tel->avg_fuel = (pkt->avg_fuel_x10 != 0xFFFFu)
+        ? ((float)pkt->avg_fuel_x10 / 10.0f)
+        : -1.0f;
+
+    tel->trip_km  = pkt->trip_km;
+    tel->range_km = pkt->range_km;
+
+    uint32_t f = pkt->flags;
+    tel->blinker_left   = (f & TEL_FLAG_BLINKER_LEFT) != 0;
+    tel->blinker_right  = (f & TEL_FLAG_BLINKER_RIGHT) != 0;
+    tel->park_brake     = (f & TEL_FLAG_PARK_BRAKE) != 0;
+    tel->cruise_on      = (f & TEL_FLAG_CRUISE_ON) != 0;
+    tel->acc_on         = (f & TEL_FLAG_ACC_ON) != 0;
+    tel->lane_assist_on = (f & TEL_FLAG_LANE_ASSIST) != 0;
+    tel->lights_on      = (f & TEL_FLAG_LIGHTS_LOW) != 0;
+    tel->high_beam      = (f & TEL_FLAG_LIGHTS_HIGH) != 0;
+    tel->beacon_on      = (f & TEL_FLAG_BEACON) != 0;
+    tel->hazard_on      = (f & TEL_FLAG_HAZARD) != 0;
+    tel->retarder_on    = (f & TEL_FLAG_RETARDER) != 0;
+    tel->diff_lock      = (f & TEL_FLAG_DIFF_LOCK) != 0;
+    tel->lift_axle      = (f & TEL_FLAG_LIFT_AXLE) != 0;
+    tel->warning_on     = (f & TEL_FLAG_WARNING) != 0;
+
+    tel->truck_x      = pkt->truck_x;
+    tel->truck_z      = pkt->truck_z;
+    tel->heading_deg  = pkt->heading_deg;
+    tel->nav_maneuver = (int)pkt->nav_maneuver;
+    tel->nav_dist_m   = pkt->nav_dist_m;
+}
 
 typedef struct {
     int current_page;
@@ -266,20 +337,6 @@ static void draw_telltale_cruise(SDL_Renderer *r, float cx, float cy, float s, S
     draw_filled_tri(r, ax, ay, ax - 5.0f, ay - 1.5f, ax + 1.5f, ay - 6.0f, col);
 }
 
-/* Lane control / lane-keeping assist icon: two converging lane lines + center vehicle bar */
-static void draw_telltale_lane(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
-    float t = 2.0f;
-    float top_y = cy - s * 0.42f;
-    float bot_y = cy + s * 0.42f;
-    /* Outer converging lane lines */
-    draw_thick_line(r, cx - s * 0.46f, bot_y, cx - s * 0.18f, top_y, t, col);
-    draw_thick_line(r, cx + s * 0.46f, bot_y, cx + s * 0.18f, top_y, t, col);
-    /* Simple truck/car silhouette in center */
-    SDL_FRect body = { cx - s * 0.13f, cy - s * 0.08f, s * 0.26f, s * 0.28f };
-    set_color(r, col);
-    SDL_RenderFillRect(r, &body);
-}
-
 /* Telltale 3: Low beam headlights — D-shaped lamp + 3 angled rays */
 static void draw_telltale_lights(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
     float t = 2.0f;
@@ -378,15 +435,93 @@ static void draw_telltale_difflock(SDL_Renderer *r, float cx, float cy, float s,
     draw_thick_line(r, cx - s * 0.14f, cy + s * 0.18f, cx + s * 0.14f, cy - s * 0.18f, t, col);
 }
 
-/* Telltale 10: Lift axle (axle + up arrow) */
-static void draw_telltale_liftaxle(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
-    float t = 2.0f;
-    float wheel_y = cy + s * 0.18f;
-    draw_thick_line(r, cx - s * 0.44f, wheel_y, cx + s * 0.44f, wheel_y, t, col);
-    draw_circle_outline(r, cx - s * 0.28f, wheel_y, s * 0.14f, t, col);
-    draw_circle_outline(r, cx + s * 0.28f, wheel_y, s * 0.14f, t, col);
-    draw_thick_line(r, cx, cy + s * 0.04f, cx, cy - s * 0.34f, t, col);
-    draw_filled_tri(r, cx, cy - s * 0.44f, cx - s * 0.16f, cy - s * 0.20f, cx + s * 0.16f, cy - s * 0.20f, col);
+/* Turn-by-turn arrow icon renderer */
+static void draw_nav_arrow(SDL_Renderer *r, float cx, float cy, float s,
+                           int maneuver, SDL_Color col) {
+    float t = 4.0f;
+    float head = s * 0.28f;
+
+    if (maneuver >= NAV_ROUNDABOUT_1 && maneuver <= NAV_ROUNDABOUT_6) {
+        int exit_num = maneuver - NAV_ROUNDABOUT_1 + 1;
+        float rad = s * 0.26f;
+        draw_circle_outline(r, cx, cy, rad, 3.0f, col);
+        /* Entry stem from bottom */
+        draw_thick_line(r, cx, cy + s * 0.48f, cx, cy + rad, 3.0f, col);
+        /* Exit angle roughly distributed counter-clockwise from bottom-right */
+        float angle = 0.7f - (float)(exit_num - 1) * 0.95f;
+        float ex = cx + cosf(angle) * rad;
+        float ey = cy + sinf(angle) * rad;
+        float tx = cx + cosf(angle) * (s * 0.46f);
+        float ty = cy + sinf(angle) * (s * 0.46f);
+        draw_thick_line(r, ex, ey, tx, ty, 3.0f, col);
+        float nx = -sinf(angle) * (head * 0.45f);
+        float ny =  cosf(angle) * (head * 0.45f);
+        float bx = cx + cosf(angle) * (s * 0.34f);
+        float by = cy + sinf(angle) * (s * 0.34f);
+        draw_filled_tri(r, tx, ty, bx + nx, by + ny, bx - nx, by - ny, col);
+        char nbuf[8];
+        snprintf(nbuf, sizeof(nbuf), "%d", exit_num);
+        draw_text_centered(r, nbuf, cx, cy + 1.0f, 1.5f, col);
+        return;
+    }
+
+    float bx = cx;
+    float by = cy + s * 0.42f;
+    float jx = cx;
+    float jy = cy + s * 0.04f;
+    float tx = cx;
+    float ty = cy - s * 0.42f;
+
+    switch (maneuver) {
+    case NAV_STRAIGHT:
+        draw_thick_line(r, bx, by, tx, ty + head * 0.3f, t, col);
+        draw_filled_tri(r, tx, ty, tx - head * 0.6f, ty + head, tx + head * 0.6f, ty + head, col);
+        break;
+    case NAV_SLIGHT_LEFT:
+        tx = cx - s * 0.28f;
+        ty = cy - s * 0.38f;
+        draw_thick_line(r, bx, by, jx, jy, t, col);
+        draw_thick_line(r, jx, jy, tx, ty, t, col);
+        draw_filled_tri(r, tx - 3.0f, ty - 3.0f, tx + head * 0.6f, ty + 2.0f, tx + 2.0f, ty + head * 0.7f, col);
+        break;
+    case NAV_SLIGHT_RIGHT:
+        tx = cx + s * 0.28f;
+        ty = cy - s * 0.38f;
+        draw_thick_line(r, bx, by, jx, jy, t, col);
+        draw_thick_line(r, jx, jy, tx, ty, t, col);
+        draw_filled_tri(r, tx + 3.0f, ty - 3.0f, tx - head * 0.6f, ty + 2.0f, tx - 2.0f, ty + head * 0.7f, col);
+        break;
+    case NAV_LEFT:
+        tx = cx - s * 0.40f;
+        ty = jy;
+        draw_thick_line(r, bx, by, jx, jy, t, col);
+        draw_thick_line(r, jx, jy, tx + head * 0.3f, ty, t, col);
+        draw_filled_tri(r, tx, ty, tx + head, ty - head * 0.6f, tx + head, ty + head * 0.6f, col);
+        break;
+    case NAV_RIGHT:
+        tx = cx + s * 0.40f;
+        ty = jy;
+        draw_thick_line(r, bx, by, jx, jy, t, col);
+        draw_thick_line(r, jx, jy, tx - head * 0.3f, ty, t, col);
+        draw_filled_tri(r, tx, ty, tx - head, ty - head * 0.6f, tx - head, ty + head * 0.6f, col);
+        break;
+    case NAV_SHARP_LEFT:
+        tx = cx - s * 0.36f;
+        ty = cy + s * 0.30f;
+        draw_thick_line(r, cx + s * 0.12f, by, cx + s * 0.12f, cy - s * 0.12f, t, col);
+        draw_thick_line(r, cx + s * 0.12f, cy - s * 0.12f, tx, ty, t, col);
+        draw_filled_tri(r, tx - 2.0f, ty + 2.0f, tx - 2.0f, ty - head * 0.7f, tx + head * 0.7f, ty - 2.0f, col);
+        break;
+    case NAV_SHARP_RIGHT:
+        tx = cx + s * 0.36f;
+        ty = cy + s * 0.30f;
+        draw_thick_line(r, cx - s * 0.12f, by, cx - s * 0.12f, cy - s * 0.12f, t, col);
+        draw_thick_line(r, cx - s * 0.12f, cy - s * 0.12f, tx, ty, t, col);
+        draw_filled_tri(r, tx + 2.0f, ty + 2.0f, tx + 2.0f, ty - head * 0.7f, tx - head * 0.7f, ty - 2.0f, col);
+        break;
+    default:
+        break;
+    }
 }
 
 /* Telltale 11: General warning — triangle outline with exclamation mark */
@@ -574,31 +709,29 @@ static int sidebar_slot_to_page(int slot, bool on_left) {
 }
 
 static void init_settings_buttons(ui_button_t *settings) {
-    snprintf(settings[0].label, sizeof(settings[0].label), "BLUETOOTH");
-    settings[0].hid_button = ACTION_BLUETOOTH;
+    snprintf(settings[0].label, sizeof(settings[0].label), "USB HID");
+    settings[0].hid_button = ACTION_USB_TOGGLE;
     settings[0].pressed = false;
 
-    snprintf(settings[1].label, sizeof(settings[1].label), "THEME");
-    settings[1].hid_button = ACTION_THEME;
+    snprintf(settings[1].label, sizeof(settings[1].label), "BLUETOOTH");
+    settings[1].hid_button = ACTION_BLUETOOTH;
     settings[1].pressed = false;
 
-    snprintf(settings[2].label, sizeof(settings[2].label), "EXIT");
-    settings[2].hid_button = ACTION_EXIT;
+    snprintf(settings[2].label, sizeof(settings[2].label), "DEVICE NAME");
+    settings[2].hid_button = ACTION_DEVICE_NAME;
     settings[2].pressed = false;
 
-    snprintf(settings[3].label, sizeof(settings[3].label), "POWER OFF");
-    settings[3].hid_button = ACTION_POWEROFF;
+    snprintf(settings[3].label, sizeof(settings[3].label), "THEME");
+    settings[3].hid_button = ACTION_THEME;
     settings[3].pressed = false;
-}
 
-static void init_modal_buttons(ui_button_t *modal) {
-    snprintf(modal[0].label, sizeof(modal[0].label), "CANCEL");
-    modal[0].hid_button = ACTION_MODAL_CANCEL;
-    modal[0].pressed = false;
+    snprintf(settings[4].label, sizeof(settings[4].label), "EXIT");
+    settings[4].hid_button = ACTION_EXIT;
+    settings[4].pressed = false;
 
-    snprintf(modal[1].label, sizeof(modal[1].label), "SHUT DOWN");
-    modal[1].hid_button = ACTION_MODAL_CONFIRM;
-    modal[1].pressed = false;
+    snprintf(settings[5].label, sizeof(settings[5].label), "POWER OFF");
+    settings[5].hid_button = ACTION_POWEROFF;
+    settings[5].pressed = false;
 }
 
 static void sync_grid_from_config(ui_button_t *grid, const dash_config_t *cfg, int page_idx) {
@@ -657,31 +790,14 @@ static void layout_settings_buttons(ui_button_t *settings, int w, int h,
     float ox = content_x(rotation);
     float cw = content_width(w);
 
-    /* Row 0 is USB HID (info only); rows 1..4 are BLUETOOTH, THEME, EXIT, POWER OFF */
     for (int i = 0; i < SETTINGS_BTN_COUNT; i++) {
         settings[i].rect = (SDL_FRect){
             ox,
-            SET_HEADER_H + (float)(i + 1) * SET_ROW_H - scroll_y,
+            SET_HEADER_H + (float)i * SET_ROW_H - scroll_y,
             cw,
             SET_ROW_H
         };
     }
-}
-
-static void layout_modal_buttons(ui_button_t *modal, int w, int h) {
-    float mw = 460.0f;
-    float mh = 220.0f;
-    if (mw > (float)w - 40.0f) {
-        mw = (float)w - 40.0f;
-    }
-    float mx = ((float)w - mw) * 0.5f;
-    float my = ((float)h - mh) * 0.5f;
-    float bh = 96.0f;
-    float by = my + mh - bh;
-    float bw = mw * 0.5f;
-
-    modal[0].rect = (SDL_FRect){ mx, by, bw, bh };
-    modal[1].rect = (SDL_FRect){ mx + bw, by, mw - bw, bh };
 }
 
 static int sidebar_hit_test(int w, int h, int rotation, float lx, float ly) {
@@ -781,10 +897,10 @@ typedef struct {
     bool quit;
     bool do_rotate;
     bool toggle_theme;
-    bool toggle_bluetooth;
+    bool tap_usb;
+    bool tap_bluetooth;
+    bool tap_device_name;
     bool open_poweroff_modal;
-    bool cancel_modal;
-    bool confirm_poweroff;
 } ui_actions_t;
 
 static void update_page_buttons(ui_button_t *buttons, int btn_count,
@@ -808,13 +924,13 @@ static void update_page_buttons(ui_button_t *buttons, int btn_count,
                 hid_gamepad_set_button(gp, buttons[i].hid_button, held[i]);
             } else if (!held[i]) {
                 switch (buttons[i].hid_button) {
-                case ACTION_EXIT:          act->quit = true; break;
-                case ACTION_ROTATE:        act->do_rotate = true; break;
-                case ACTION_THEME:         act->toggle_theme = true; break;
-                case ACTION_BLUETOOTH:     act->toggle_bluetooth = true; break;
-                case ACTION_POWEROFF:      act->open_poweroff_modal = true; break;
-                case ACTION_MODAL_CANCEL:  act->cancel_modal = true; break;
-                case ACTION_MODAL_CONFIRM: act->confirm_poweroff = true; break;
+                case ACTION_EXIT:        act->quit = true; break;
+                case ACTION_ROTATE:      act->do_rotate = true; break;
+                case ACTION_THEME:       act->toggle_theme = true; break;
+                case ACTION_USB_TOGGLE:  act->tap_usb = true; break;
+                case ACTION_BLUETOOTH:   act->tap_bluetooth = true; break;
+                case ACTION_DEVICE_NAME: act->tap_device_name = true; break;
+                case ACTION_POWEROFF:    act->open_poweroff_modal = true; break;
                 default: break;
                 }
             }
@@ -922,7 +1038,8 @@ static void render_sidebar(SDL_Renderer *r, int w, int h, int rotation, dash_pag
 }
 
 static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
-                                  const telemetry_t *tel, int tel_page) {
+                                  const telemetry_t *tel, const map_data_t *map,
+                                  int tel_page) {
     /* Top telemetry bar: 5 equal cells (SPEED | RPM | GEAR | TIME | FUEL) */
     SDL_FRect top = { ox, 0.0f, cw, TOP_BAR_H };
     set_color(r, g_theme->surface);
@@ -1014,11 +1131,42 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
     float info_x = ox + map_w;
     float info_w = cw - map_w;
 
-    /* Left: Map panel */
+    /* Left: Map panel (light gray roads + blue active route + turn-by-turn badge) */
     SDL_FRect map_rc = { ox, body_y, map_w, body_h };
-    set_color(r, g_theme->bg);
-    SDL_RenderFillRect(r, &map_rc);
-    draw_text_centered(r, "MAP", ox + map_w * 0.5f, body_y + body_h * 0.5f, 2.5f, g_theme->text_muted);
+    if (map && (map->road_count > 0 || map->route_count > 0)) {
+        SDL_Color road_col = (g_theme == &THEME_LIGHT)
+            ? (SDL_Color){ 165, 165, 165, 255 }
+            : (SDL_Color){ 115, 115, 115, 255 };
+        SDL_Color route_col = { 59, 130, 246, 255 }; /* blue route */
+        map_render(r, map, map_rc,
+                   tel->truck_x, tel->truck_z, tel->heading_deg,
+                   g_theme->bg, road_col, route_col, g_theme->text_pri);
+    } else {
+        set_color(r, g_theme->bg);
+        SDL_RenderFillRect(r, &map_rc);
+        draw_text_centered(r, "MAP", ox + map_w * 0.5f, body_y + body_h * 0.5f, 2.5f, g_theme->text_muted);
+    }
+
+    if (tel->nav_maneuver != NAV_NONE && tel->nav_dist_m <= 3000u) {
+        SDL_FRect nav_box = { ox + 12.0f, body_y + 12.0f, 118.0f, 118.0f };
+        set_color(r, g_theme->surface);
+        SDL_RenderFillRect(r, &nav_box);
+        set_color(r, g_theme->border);
+        SDL_RenderRect(r, &nav_box);
+
+        draw_nav_arrow(r, nav_box.x + nav_box.w * 0.5f, nav_box.y + 44.0f,
+                       60.0f, tel->nav_maneuver, g_theme->text_pri);
+
+        char dbuf[24];
+        if (tel->nav_dist_m >= 1000u) {
+            snprintf(dbuf, sizeof(dbuf), "%.1f KM", (float)tel->nav_dist_m / 1000.0f);
+        } else {
+            snprintf(dbuf, sizeof(dbuf), "%u M", (unsigned)tel->nav_dist_m);
+        }
+        draw_text_centered(r, dbuf,
+                           nav_box.x + nav_box.w * 0.5f, nav_box.y + 98.0f,
+                           1.5f, g_theme->text_pri);
+    }
 
     /* Right panel: borderless scrollable 2-page telemetry (0 = lights, 1 = drive info) */
     SDL_FRect info_rc = { info_x, body_y, info_w, body_h };
@@ -1034,12 +1182,11 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
             : (SDL_Color){  56,  56,  56, 255 };
         SDL_Color blue_col = { 59, 130, 246, 255 };
 
-        /* Top row inside telemetry panel: Cruise + set speed + ACC (left), Lane control (right) */
+        /* Top row inside telemetry panel: Cruise + set speed + ACC */
         float assist_h = 56.0f;
         float assist_cy = body_y + assist_h * 0.5f + 4.0f;
         SDL_Color cc_col = tel->cruise_on ? g_theme->accent_grn : unlit_col;
         SDL_Color acc_col = (tel->cruise_on && tel->acc_on) ? g_theme->accent_grn : unlit_col;
-        SDL_Color lane_col = tel->lane_assist_on ? g_theme->accent_grn : unlit_col;
 
         draw_telltale_cruise(r, info_x + 32.0f, assist_cy, 32.0f, cc_col);
         if (tel->cruise_speed_kmh > 0) {
@@ -1050,9 +1197,6 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
         draw_text_left(r, buf, info_x + 56.0f, assist_cy - 6.0f, 2.0f,
                        tel->cruise_on ? g_theme->text_pri : unlit_col);
         draw_text_left(r, "ACC", info_x + 56.0f, assist_cy + 13.0f, 1.0f, acc_col);
-
-        /* Lane control indicator on the right */
-        draw_telltale_lane(r, info_x + info_w - 36.0f, assist_cy, 34.0f, lane_col);
 
         /* Compact borderless 5x2 grid of remaining 10 ETS2 telltale lights */
         float grid_y = body_y + assist_h + 12.0f;
@@ -1345,69 +1489,191 @@ static void render_buttons_page(SDL_Renderer *r, float ox, float cw, int h, int 
     render_volume_bar(r, ox, cw, h, rotation, cfg, pager->current_page);
 }
 
+typedef struct {
+    bool available;
+    bool charging;
+    int percent;
+    Uint64 last_poll_ms;
+} battery_status_t;
+
+static bool read_sysfs_line(const char *path, char *buf, size_t buf_len) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return false;
+    }
+    bool ok = (fgets(buf, (int)buf_len, fp) != NULL);
+    fclose(fp);
+    if (!ok) {
+        return false;
+    }
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return true;
+}
+
+static void poll_battery_status(battery_status_t *bat) {
+    Uint64 now = SDL_GetTicks();
+    if (bat->last_poll_ms != 0 && (now - bat->last_poll_ms) < 5000) {
+        return;
+    }
+    bat->last_poll_ms = now;
+    bat->available = false;
+    bat->charging = false;
+    bat->percent = -1;
+
+    DIR *dir = opendir("/sys/class/power_supply");
+    if (!dir) {
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char path[320];
+        char val[64];
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type", ent->d_name);
+        if (!read_sysfs_line(path, val, sizeof(val)) || strcmp(val, "Battery") != 0) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", ent->d_name);
+        if (read_sysfs_line(path, val, sizeof(val))) {
+            int p = atoi(val);
+            if (p < 0) p = 0;
+            if (p > 100) p = 100;
+            bat->percent = p;
+            bat->available = true;
+        }
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/status", ent->d_name);
+        if (read_sysfs_line(path, val, sizeof(val))) {
+            if (strcmp(val, "Charging") == 0 || strcmp(val, "Full") == 0) {
+                bat->charging = true;
+            }
+        }
+        if (bat->available) {
+            break;
+        }
+    }
+    closedir(dir);
+}
+
+static void draw_battery_indicator(SDL_Renderer *r, float right_x, float cy) {
+    static battery_status_t bat = { 0 };
+    poll_battery_status(&bat);
+
+    const float bw = 34.0f;
+    const float bh = 18.0f;
+    const float nub_w = 3.0f;
+    const float nub_h = 8.0f;
+    float bx = right_x - nub_w - bw;
+    float by = cy - bh * 0.5f;
+
+    SDL_Color col = g_theme->text_muted;
+    char txt[16];
+    if (!bat.available) {
+        snprintf(txt, sizeof(txt), "N/A");
+    } else {
+        snprintf(txt, sizeof(txt), "%d%%", bat.percent);
+        if (bat.charging) {
+            col = g_theme->accent_grn;
+        } else if (bat.percent <= 15) {
+            col = g_theme->accent_red;
+        } else if (bat.percent <= 30) {
+            col = g_theme->accent_amb;
+        } else {
+            col = g_theme->text_pri;
+        }
+    }
+
+    draw_text_right(r, txt, bx - 10.0f, cy, 1.75f, col);
+
+    /* Battery outline + terminal nub */
+    set_color(r, col);
+    SDL_FRect body = { bx, by, bw, bh };
+    SDL_RenderRect(r, &body);
+    SDL_FRect nub = { bx + bw, cy - nub_h * 0.5f, nub_w, nub_h };
+    SDL_RenderFillRect(r, &nub);
+
+    /* Charge fill bar */
+    if (bat.available && bat.percent > 0) {
+        float inner_max = bw - 6.0f;
+        float fill_w = inner_max * ((float)bat.percent / 100.0f);
+        if (fill_w < 2.0f) {
+            fill_w = 2.0f;
+        }
+        SDL_FRect fill = { bx + 3.0f, by + 3.0f, fill_w, bh - 6.0f };
+        SDL_RenderFillRect(r, &fill);
+    }
+
+    /* Small charging bolt overlay when charging */
+    if (bat.available && bat.charging) {
+        float mx = bx + bw * 0.5f;
+        SDL_Color bolt = g_theme->bg;
+        draw_thick_line(r, mx + 2.0f, by + 3.0f, mx - 2.0f, cy, 2.0f, bolt);
+        draw_thick_line(r, mx - 2.0f, cy, mx + 2.0f, cy, 2.0f, bolt);
+        draw_thick_line(r, mx + 2.0f, cy, mx - 2.0f, by + bh - 3.0f, 2.0f, bolt);
+    }
+}
+
 static void render_settings_page(SDL_Renderer *r, float ox, float cw, int h,
                                  int rotation,
                                  const ui_button_t *settings,
                                  const hid_gamepad_t *gp,
+                                 bool usb_enabled,
+                                 const bt_hid_t *bt,
                                  bool light_mode,
-                                 bool bt_enabled,
                                  float scroll_y) {
-    /*
-     * Avoid SDL_SetRenderClipRect across SDL_SetRenderScale(2.0f) calls:
-     * SDL3 scales the active clip rect when render scale changes, clipping
-     * the top half of row 0. The opaque header drawn last masks scrolled rows.
-     */
+    (void)scroll_y;
     float view_h = (float)h - SET_HEADER_H;
 
     SDL_FRect list_bg = { ox, SET_HEADER_H, cw, view_h };
     set_color(r, g_theme->surface);
     SDL_RenderFillRect(r, &list_bg);
 
-    /* Row 0: USB HID (info) */
-    float r0_y = SET_HEADER_H - scroll_y;
-    float r0_cy = r0_y + SET_ROW_H * 0.5f;
-    draw_text_left(r, "USB HID", ox + 20.0f, r0_cy, 2.0f, g_theme->text_muted);
-    draw_text_right(r, gp->dry_run ? "DRY-RUN" : "CONNECTED",
-                    ox + cw - 20.0f, r0_cy, 2.0f,
-                    gp->dry_run ? g_theme->accent_amb : g_theme->accent_grn);
+    for (int i = 0; i < SETTINGS_BTN_COUNT; i++) {
+        const ui_button_t *b = &settings[i];
+        bool is_power = (b->hid_button == ACTION_POWEROFF);
+        SDL_Color fill = g_theme->surface;
+        SDL_Color lbl_col = g_theme->text_muted;
+        SDL_Color val_col = g_theme->text_pri;
 
-    /* Row 1: BLUETOOTH toggle */
-    const ui_button_t *bbtn = &settings[0];
-    SDL_Color b_fill = bbtn->pressed ? g_theme->btn_pressed : g_theme->surface;
-    SDL_Color b_lbl = bbtn->pressed ? g_theme->text_inv : g_theme->text_muted;
-    SDL_Color b_val = bbtn->pressed ? g_theme->text_inv : (bt_enabled ? g_theme->accent_grn : g_theme->text_pri);
-    set_color(r, b_fill);
-    SDL_RenderFillRect(r, &bbtn->rect);
-    draw_text_left(r, "BLUETOOTH", ox + 20.0f, bbtn->rect.y + bbtn->rect.h * 0.5f, 2.0f, b_lbl);
-    draw_text_right(r, bt_enabled ? "ON" : "OFF",
-                    ox + cw - 20.0f, bbtn->rect.y + bbtn->rect.h * 0.5f, 2.0f, b_val);
+        if (b->pressed) {
+            fill = is_power ? g_theme->accent_red : g_theme->btn_pressed;
+            lbl_col = is_power ? (SDL_Color){ 255, 255, 255, 255 } : g_theme->text_inv;
+            val_col = lbl_col;
+        } else if (is_power) {
+            lbl_col = g_theme->accent_red;
+        } else if (b->hid_button == ACTION_EXIT) {
+            lbl_col = g_theme->text_pri;
+        }
 
-    /* Row 2: THEME toggle */
-    const ui_button_t *tbtn = &settings[1];
-    SDL_Color t_fill = tbtn->pressed ? g_theme->btn_pressed : g_theme->surface;
-    SDL_Color t_lbl = tbtn->pressed ? g_theme->text_inv : g_theme->text_muted;
-    SDL_Color t_val = tbtn->pressed ? g_theme->text_inv : g_theme->text_pri;
-    set_color(r, t_fill);
-    SDL_RenderFillRect(r, &tbtn->rect);
-    draw_text_left(r, "THEME", ox + 20.0f, tbtn->rect.y + tbtn->rect.h * 0.5f, 2.0f, t_lbl);
-    draw_text_right(r, light_mode ? "LIGHT" : "DARK",
-                    ox + cw - 20.0f, tbtn->rect.y + tbtn->rect.h * 0.5f, 2.0f, t_val);
+        set_color(r, fill);
+        SDL_RenderFillRect(r, &b->rect);
 
-    /* Row 3: EXIT */
-    const ui_button_t *ebtn = &settings[2];
-    SDL_Color e_fill = ebtn->pressed ? g_theme->btn_pressed : g_theme->surface;
-    SDL_Color e_txt = ebtn->pressed ? g_theme->text_inv : g_theme->text_pri;
-    set_color(r, e_fill);
-    SDL_RenderFillRect(r, &ebtn->rect);
-    draw_text_left(r, ebtn->label, ox + 20.0f, ebtn->rect.y + ebtn->rect.h * 0.5f, 2.0f, e_txt);
+        float cy = b->rect.y + b->rect.h * 0.5f;
+        draw_text_left(r, b->label, ox + 20.0f, cy, 2.0f, lbl_col);
 
-    /* Row 4: POWER OFF */
-    const ui_button_t *pbtn = &settings[3];
-    SDL_Color p_fill = pbtn->pressed ? g_theme->accent_red : g_theme->surface;
-    SDL_Color p_txt = pbtn->pressed ? (SDL_Color){ 255, 255, 255, 255 } : g_theme->accent_red;
-    set_color(r, p_fill);
-    SDL_RenderFillRect(r, &pbtn->rect);
-    draw_text_left(r, pbtn->label, ox + 20.0f, pbtn->rect.y + pbtn->rect.h * 0.5f, 2.0f, p_txt);
+        if (b->hid_button == ACTION_USB_TOGGLE) {
+            const char *v = !usb_enabled ? "OFF" : (gp->dry_run ? "DRY-RUN" : "ON");
+            SDL_Color vc = b->pressed ? val_col
+                : (!usb_enabled ? g_theme->text_muted
+                   : (gp->dry_run ? g_theme->accent_amb : g_theme->accent_grn));
+            draw_text_right(r, v, ox + cw - 20.0f, cy, 2.0f, vc);
+        } else if (b->hid_button == ACTION_BLUETOOTH) {
+            const char *v = bt->connected ? bt->connected_name
+                : (bt->discoverable ? "DISCOVERABLE" : "OFF");
+            SDL_Color vc = b->pressed ? val_col
+                : (bt->connected ? g_theme->accent_grn
+                   : (bt->discoverable ? g_theme->accent_amb : g_theme->text_muted));
+            draw_text_right(r, v, ox + cw - 20.0f, cy, 1.75f, vc);
+        } else if (b->hid_button == ACTION_DEVICE_NAME) {
+            draw_text_right(r, bt->device_name, ox + cw - 20.0f, cy, 1.75f, val_col);
+        } else if (b->hid_button == ACTION_THEME) {
+            draw_text_right(r, light_mode ? "LIGHT" : "DARK", ox + cw - 20.0f, cy, 2.0f, val_col);
+        }
+    }
 
     /* 1px horizontal dividers */
     set_color(r, g_theme->border);
@@ -1435,73 +1701,25 @@ static void render_settings_page(SDL_Renderer *r, float ox, float cw, int h,
     set_color(r, g_theme->bg);
     SDL_RenderFillRect(r, &hdr);
     draw_text_left(r, "SETTINGS", ox + 20.0f, SET_HEADER_H * 0.5f, 2.25f, g_theme->text_pri);
+    draw_battery_indicator(r, ox + cw - 20.0f, SET_HEADER_H * 0.5f);
     set_color(r, g_theme->border);
     SDL_RenderLine(r, ox, SET_HEADER_H, ox + cw, SET_HEADER_H);
-}
-
-static void render_shutdown_modal(SDL_Renderer *r, int w, int h,
-                                  const ui_button_t *modal) {
-    /* Subtle dimmed backdrop */
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(r, 0, 0, 0, 170);
-    SDL_FRect full = { 0.0f, 0.0f, (float)w, (float)h };
-    SDL_RenderFillRect(r, &full);
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
-
-    float mw = modal[0].rect.w + modal[1].rect.w;
-    float mh = 220.0f;
-    float mx = modal[0].rect.x;
-    float my = modal[0].rect.y + modal[0].rect.h - mh;
-
-    SDL_FRect box = { mx, my, mw, mh };
-    set_color(r, g_theme->surface);
-    SDL_RenderFillRect(r, &box);
-
-    float msg_h = mh - modal[0].rect.h;
-    draw_text_centered(r, "SHUT DOWN DEVICE?",
-                       mx + mw * 0.5f, my + msg_h * 0.5f,
-                       2.25f, g_theme->text_pri);
-
-    /* CANCEL */
-    SDL_Color c_fill = modal[0].pressed ? g_theme->btn_pressed : g_theme->bg;
-    SDL_Color c_txt = modal[0].pressed ? g_theme->text_inv : g_theme->text_pri;
-    set_color(r, c_fill);
-    SDL_RenderFillRect(r, &modal[0].rect);
-    draw_text_centered(r, modal[0].label,
-                       modal[0].rect.x + modal[0].rect.w * 0.5f,
-                       modal[0].rect.y + modal[0].rect.h * 0.5f,
-                       2.0f, c_txt);
-
-    /* SHUT DOWN */
-    SDL_Color s_fill = modal[1].pressed ? g_theme->accent_red : g_theme->bg;
-    SDL_Color s_txt = modal[1].pressed
-        ? (SDL_Color){ 255, 255, 255, 255 }
-        : g_theme->accent_red;
-    set_color(r, s_fill);
-    SDL_RenderFillRect(r, &modal[1].rect);
-    draw_text_centered(r, modal[1].label,
-                       modal[1].rect.x + modal[1].rect.w * 0.5f,
-                       modal[1].rect.y + modal[1].rect.h * 0.5f,
-                       2.0f, s_txt);
-
-    set_color(r, g_theme->border);
-    SDL_RenderRect(r, &box);
-    SDL_RenderLine(r, mx, modal[0].rect.y, mx + mw, modal[0].rect.y);
-    SDL_RenderLine(r, modal[1].rect.x, modal[1].rect.y, modal[1].rect.x, my + mh);
 }
 
 static void render_frame(SDL_Renderer *r, int w, int h,
                          dash_page_t page,
                          const telemetry_t *tel,
+                         const map_data_t *map,
                          int tel_page,
                          const dash_config_t *cfg,
                          const pager_state_t *pager,
                          const ui_button_t *grid,
                          const ui_button_t *settings,
-                         const ui_button_t *modal,
-                         bool confirm_shutdown,
+                         const prompt_modal_t *pm,
+                         const touch_kbd_t *kbd,
                          bool light_mode,
-                         bool bt_enabled,
+                         bool usb_enabled,
+                         const bt_hid_t *bt,
                          float settings_scroll_y,
                          const hid_gamepad_t *gp,
                          int rotation) {
@@ -1509,26 +1727,39 @@ static void render_frame(SDL_Renderer *r, int w, int h,
     set_color(r, g_theme->bg);
     SDL_RenderClear(r);
 
+    if (kbd && kbd->active) {
+        kbd_render(r, kbd, w, h,
+                   g_theme->bg, g_theme->surface, g_theme->border,
+                   g_theme->text_pri, g_theme->text_muted,
+                   g_theme->text_inv, g_theme->btn_pressed);
+        return;
+    }
+
+    if (pm && pm->active) {
+        prompt_render(r, pm, w, h, sidebar_on_left(rotation),
+                      g_theme->bg, g_theme->surface, g_theme->border,
+                      g_theme->text_pri, g_theme->text_muted,
+                      g_theme->text_inv, g_theme->btn_pressed,
+                      g_theme->accent_red);
+        return;
+    }
+
     float ox = content_x(rotation);
     float cw = content_width(w);
     switch (page) {
     case PAGE_DASHBOARD:
-        render_dashboard_page(r, ox, cw, h, tel, tel_page);
+        render_dashboard_page(r, ox, cw, h, tel, map, tel_page);
         break;
     case PAGE_BUTTONS:
         render_buttons_page(r, ox, cw, h, rotation, cfg, pager, grid);
         break;
     case PAGE_SETTINGS:
         render_settings_page(r, ox, cw, h, rotation, settings, gp,
-                             light_mode, bt_enabled, settings_scroll_y);
+                             usb_enabled, bt, light_mode, settings_scroll_y);
         break;
     }
 
     render_sidebar(r, w, h, rotation, page);
-
-    if (confirm_shutdown) {
-        render_shutdown_modal(r, w, h, modal);
-    }
 }
 
 static bool parse_rotation_arg(const char *arg, int *out_rot) {
@@ -1554,6 +1785,69 @@ static void print_usage(const char *prog) {
            "  --dump-descriptor <path>  Write raw HID report descriptor and exit\n"
            "  --help                    Show this help\n",
            prog);
+}
+
+static void handle_prompt_slot(prompt_modal_t *pm, int slot,
+                               bool *usb_enabled, hid_gamepad_t *gp,
+                               const char *hid_path, bt_hid_t *bt,
+                               bool *do_poweroff, bool *quit,
+                               bool is_fbdev) {
+    if (!pm->active || slot < 0 || slot > 2 || !pm->opts[slot]) {
+        return;
+    }
+    prompt_kind_t kind = pm->kind;
+    prompt_close(pm);
+
+    switch (kind) {
+    case PROMPT_POWEROFF:
+        if (slot == 0) {
+            *do_poweroff = true;
+            *quit = true;
+        }
+        break;
+    case PROMPT_BT_CONNECTED:
+        if (slot == 0) {
+            bt_hid_disconnect(bt);
+            bt_hid_start_discoverable(bt);
+            prompt_open(pm, PROMPT_BT_DISCOVERABLE,
+                        "DISCOVERABLE AS", bt->device_name,
+                        NULL, false, NULL, false, "DISMISS", false);
+        }
+        break;
+    case PROMPT_BT_DISCOVERABLE:
+        if (slot == 0) {
+            /* Stop Bluetooth discovery */
+            bt_hid_stop(bt);
+        }
+        /* slot 2 = DISMISS (stays discoverable in background until connected or cancelled) */
+        break;
+    case PROMPT_CONFIRM_DISABLE_USB:
+        if (slot == 0) {
+            /* Disable USB HID and start Bluetooth discoverable */
+            if (*usb_enabled) {
+                hid_gamepad_close(gp);
+                *usb_enabled = false;
+            }
+            bt_hid_start_discoverable(bt);
+            prompt_open(pm, PROMPT_BT_DISCOVERABLE,
+                        "DISCOVERABLE AS", bt->device_name,
+                        NULL, false, NULL, false, "DISMISS", false);
+        }
+        break;
+    case PROMPT_CONFIRM_DISABLE_BT:
+        if (slot == 0) {
+            /* Stop Bluetooth and re-enable USB HID */
+            bt_hid_stop(bt);
+            if (!*usb_enabled) {
+                hid_gamepad_open(gp, hid_path);
+                *usb_enabled = true;
+            }
+            (void)is_fbdev;
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 static int run_fbdev_mode(const char *fb_path, const char *touch_path,
@@ -1586,6 +1880,9 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
 
     hid_gamepad_t gp;
     hid_gamepad_open(&gp, hid_path);
+
+    telemetry_rx_t tel_rx;
+    telemetry_rx_open(&tel_rx, TELEMETRY_UDP_PORT);
 
     int win_w = fb.fb_w;
     int win_h = fb.fb_h;
@@ -1622,6 +1919,9 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     dash_config_t cfg;
     dash_config_load(&cfg, renderer, config_dir);
 
+    map_data_t map;
+    map_data_load(&map, config_dir);
+
     pager_state_t pager;
     memset(&pager, 0, sizeof(pager));
     pager.swipe_finger_id = -1;
@@ -1631,18 +1931,23 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     bool set_dragging = false;
     float set_drag_start_y = 0.0f;
     float set_drag_start_scroll = 0.0f;
-    bool bt_enabled = (system("rc-service bluetooth status >/dev/null 2>&1") == 0);
+
+    bool usb_enabled = true;
+    bt_hid_t bt;
+    bt_hid_init(&bt, config_dir);
+    prompt_modal_t pm;
+    memset(&pm, 0, sizeof(pm));
+    touch_kbd_t kbd;
+    memset(&kbd, 0, sizeof(kbd));
+    Uint64 last_bt_poll_ms = 0;
 
     ui_button_t grid[GRID_BTN_COUNT];
     ui_button_t settings[SETTINGS_BTN_COUNT];
-    ui_button_t modal[MODAL_BTN_COUNT];
     memset(grid, 0, sizeof(grid));
     sync_grid_from_config(grid, &cfg, pager.current_page);
     init_settings_buttons(settings);
-    init_modal_buttons(modal);
     layout_grid_buttons(grid, logical_w, logical_h, rotation);
     layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
-    layout_modal_buttons(modal, logical_w, logical_h);
 
     telemetry_t tel = {
         .connected     = false,
@@ -1659,9 +1964,6 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
         .rest_time     = "--:--",
     };
     int tel_page = 0;
-    bool tel_drag_tracking = false;
-    bool tel_drag_swiped = false;
-    float tel_drag_start_x = 0.0f;
     dash_page_t page = PAGE_DASHBOARD;
 
     pointer_state_t pointers[MAX_POINTERS];
@@ -1670,7 +1972,9 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     ui_actions_t act;
     memset(&act, 0, sizeof(act));
     bool light_mode = false;
-    bool confirm_shutdown = false;
+    bool tel_drag_tracking = false;
+    bool tel_drag_swiped = false;
+    float tel_drag_start_x = 0.0f;
     bool do_poweroff = false;
     int pending_rot = -1;
     Uint64 last_accel_ms = 0;
@@ -1683,12 +1987,27 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     }
 
     while (!act.quit && !g_stop) {
+        telemetry_packet_t pkt;
+        if (telemetry_rx_poll(&tel_rx, &pkt)) {
+            apply_telemetry_packet(&tel, &pkt);
+            if (map.route_count >= 3) {
+                int local_nav = NAV_NONE;
+                uint32_t local_dist = 0;
+                map_compute_next_turn(&map, tel.truck_x, tel.truck_z, 3000.0f,
+                                      &local_nav, &local_dist);
+                tel.nav_maneuver = local_nav;
+                tel.nav_dist_m = local_dist;
+            }
+        }
+
         if (g_reload) {
             g_reload = 0;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
+            release_all_buttons(grid, settings, NULL, &gp);
             dash_config_free(&cfg);
             dash_config_load(&cfg, renderer, config_dir);
+            map_data_free(&map);
+            map_data_load(&map, config_dir);
             if (pager.current_page >= cfg.page_count) {
                 pager.current_page = cfg.page_count - 1;
             }
@@ -1700,11 +2019,23 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
             fflush(stdout);
         }
 
+        if (bt.enabled) {
+            Uint64 now_ms = SDL_GetTicks();
+            if (now_ms - last_bt_poll_ms >= 3000) {
+                last_bt_poll_ms = now_ms;
+                bool was_conn = bt.connected;
+                bt_hid_poll_status(&bt);
+                if (!was_conn && bt.connected && pm.active && pm.kind == PROMPT_BT_DISCOVERABLE) {
+                    prompt_close(&pm);
+                }
+            }
+        }
+
         if (pager.animating && (float)(SDL_GetTicks() - pager.anim_start_ms) >= SLIDE_ANIM_MS) {
             pager.animating = false;
         }
 
-        if (rotation_arg < 0 && !confirm_shutdown) {
+        if (rotation_arg < 0 && !pm.active && !kbd.active) {
             Uint64 now_ms = SDL_GetTicks();
             if (now_ms - last_accel_ms >= 250) {
                 last_accel_ms = now_ms;
@@ -1719,10 +2050,15 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
         int next_page = -1;
         int vol_ev = 0;
         if (fbdev_poll_menu_keys(&fb, &next_page, &vol_ev)) {
-            if (!confirm_shutdown) {
+            if (pm.active) {
+                if (next_page >= 0) {
+                    handle_prompt_slot(&pm, next_page, &usb_enabled, &gp, hid_path,
+                                       &bt, &do_poweroff, &act.quit, true);
+                }
+            } else if (!kbd.active) {
                 if (next_page >= 0 && next_page != (int)page) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, modal, &gp);
+                    release_all_buttons(grid, settings, NULL, &gp);
                     pager.swipe_tracking = false;
                     pager.swipe_dragging = false;
                     pager.drag_dx = 0.0f;
@@ -1730,27 +2066,54 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                 }
                 if (vol_ev != 0 && page == PAGE_BUTTONS) {
                     int dir = (rotation == 270) ? vol_ev : -vol_ev;
-                    pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                    pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp,
                                dir, content_width(logical_w));
                 }
             }
         }
 
         if (fbdev_poll_touch(&fb)) {
-            if (confirm_shutdown) {
-                clear_pointers(pointers);
-                for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
-                    if (fb.slots[s].active) {
-                        float lx, ly;
-                        map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
-                                       win_w, win_h, rotation, &lx, &ly);
-                        pointers[s].active = true;
-                        pointers[s].is_mouse = false;
-                        pointers[s].finger_id = (SDL_FingerID)s;
-                        pointers[s].button_idx = hit_test(modal, MODAL_BTN_COUNT, lx, ly);
+            if (kbd.active) {
+                static bool prev_kbd_s0 = false;
+                bool s0 = fb.slots[0].active;
+                if (s0 && !prev_kbd_s0) {
+                    float lx, ly;
+                    map_to_logical(fb.slots[0].sx, fb.slots[0].sy,
+                                   win_w, win_h, rotation, &lx, &ly);
+                    int kret = kbd_handle_tap(&kbd, logical_w, logical_h, lx, ly);
+                    if (kret == 1 && kbd.buf[0] != '\0') {
+                        bt_hid_save_name(&bt, kbd.buf);
                     }
                 }
-                update_page_buttons(modal, MODAL_BTN_COUNT, pointers, &gp, &act);
+                prev_kbd_s0 = s0;
+            } else if (pm.active) {
+                static bool prev_pm_s0 = false;
+                static int pm_down_slot = -1;
+                bool s0 = fb.slots[0].active;
+                bool on_left = sidebar_on_left(rotation);
+                if (s0) {
+                    float lx, ly;
+                    map_to_logical(fb.slots[0].sx, fb.slots[0].sy,
+                                   win_w, win_h, rotation, &lx, &ly);
+                    int slot = prompt_hit_test(&pm, logical_w, logical_h, on_left, lx, ly);
+                    if (!prev_pm_s0) {
+                        pm_down_slot = slot;
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        pm.opt_pressed[i] = (i == slot);
+                    }
+                } else if (prev_pm_s0) {
+                    for (int i = 0; i < 3; i++) {
+                        pm.opt_pressed[i] = false;
+                    }
+                    if (pm_down_slot >= 0) {
+                        int chosen = pm_down_slot;
+                        pm_down_slot = -1;
+                        handle_prompt_slot(&pm, chosen, &usb_enabled, &gp, hid_path,
+                                           &bt, &do_poweroff, &act.quit, true);
+                    }
+                }
+                prev_pm_s0 = s0;
             } else {
                 float cw = content_width(logical_w);
                 bool switched_page = false;
@@ -1763,7 +2126,7 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                         int sb = sidebar_hit_test(logical_w, logical_h, rotation, lx, ly);
                         if (sb >= 0 && sb != (int)page) {
                             clear_pointers(pointers);
-                            release_all_buttons(grid, settings, modal, &gp);
+                            release_all_buttons(grid, settings, NULL, &gp);
                             pager.swipe_tracking = false;
                             pager.swipe_dragging = false;
                             pager.drag_dx = 0.0f;
@@ -1818,25 +2181,34 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                     }
 
                     bool vol_tapped = false;
+                    static int pending_tap_btn = -1;
                     if (s0_active && !prev_s0_active) {
                         int vdir = vol_bar_hit_test(logical_w, logical_h, rotation, s0_lx, s0_ly);
                         if (vdir != 0) {
-                            pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp, vdir, cw);
+                            pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp, vdir, cw);
                             vol_tapped = true;
+                            pending_tap_btn = -1;
                         } else {
                             pager.swipe_tracking = true;
                             pager.swipe_dragging = false;
                             pager.swipe_start_x = s0_lx;
                             pager.swipe_start_y = s0_ly;
                             pager.drag_dx = 0.0f;
+                            pending_tap_btn = hit_test(grid, GRID_BTN_COUNT, s0_lx, s0_ly);
+                            for (int i = 0; i < GRID_BTN_COUNT; i++) {
+                                grid[i].pressed = (i == pending_tap_btn);
+                            }
                         }
                     } else if (s0_active && pager.swipe_tracking) {
                         float dx = s0_lx - pager.swipe_start_x;
                         float dy = s0_ly - pager.swipe_start_y;
                         if (!pager.swipe_dragging && fabsf(dx) > SWIPE_THRESHOLD_PX && fabsf(dx) > fabsf(dy)) {
                             pager.swipe_dragging = true;
+                            pending_tap_btn = -1;
                             clear_pointers(pointers);
-                            release_all_buttons(grid, settings, modal, &gp);
+                            for (int i = 0; i < GRID_BTN_COUNT; i++) {
+                                grid[i].pressed = false;
+                            }
                         }
                         if (pager.swipe_dragging) {
                             if ((dx > 0.0f && pager.current_page == 0) ||
@@ -1853,7 +2225,7 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                             pager.drag_dx = 0.0f;
                             if (dx < -cw * 0.22f && pager.current_page < cfg.page_count - 1) {
                                 clear_pointers(pointers);
-                                release_all_buttons(grid, settings, modal, &gp);
+                                release_all_buttons(grid, settings, NULL, &gp);
                                 pager.anim_from_page = pager.current_page;
                                 pager.current_page++;
                                 pager.anim_start_offset = dx + cw;
@@ -1863,7 +2235,7 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                                 sync_grid_from_config(grid, &cfg, pager.current_page);
                             } else if (dx > cw * 0.22f && pager.current_page > 0) {
                                 clear_pointers(pointers);
-                                release_all_buttons(grid, settings, modal, &gp);
+                                release_all_buttons(grid, settings, NULL, &gp);
                                 pager.anim_from_page = pager.current_page;
                                 pager.current_page--;
                                 pager.anim_start_offset = dx - cw;
@@ -1872,26 +2244,23 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                                 pager.animating = true;
                                 sync_grid_from_config(grid, &cfg, pager.current_page);
                             }
+                        } else if (pending_tap_btn >= 0 && pending_tap_btn < GRID_BTN_COUNT) {
+                            /* Fire HID click only on clean finger lift-off (not during swipe) */
+                            int hb = grid[pending_tap_btn].hid_button;
+                            if (hb >= 0) {
+                                hid_gamepad_set_button(&gp, hb, true);
+                                SDL_Delay(35);
+                                hid_gamepad_set_button(&gp, hb, false);
+                            }
                         }
+                        for (int i = 0; i < GRID_BTN_COUNT; i++) {
+                            grid[i].pressed = false;
+                        }
+                        pending_tap_btn = -1;
                         pager.swipe_tracking = false;
                     }
                     prev_s0_active = s0_active;
-
-                    if (!vol_tapped && !pager.swipe_dragging) {
-                        clear_pointers(pointers);
-                        for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
-                            if (fb.slots[s].active) {
-                                float lx, ly;
-                                map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
-                                               win_w, win_h, rotation, &lx, &ly);
-                                pointers[s].active = true;
-                                pointers[s].is_mouse = false;
-                                pointers[s].finger_id = (SDL_FingerID)s;
-                                pointers[s].button_idx = hit_test(grid, GRID_BTN_COUNT, lx, ly);
-                            }
-                        }
-                        update_page_buttons(grid, GRID_BTN_COUNT, pointers, &gp, &act);
-                    }
+                    (void)vol_tapped;
                 } else if (!switched_page && page == PAGE_SETTINGS) {
                     bool s0_active = fb.slots[0].active;
                     static bool prev_set_s0 = false;
@@ -1912,7 +2281,7 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                         if (!set_dragging && fabsf(dy) > SET_DRAG_THRESH_PX) {
                             set_dragging = true;
                             clear_pointers(pointers);
-                            release_all_buttons(grid, settings, modal, &gp);
+                            release_all_buttons(grid, settings, NULL, &gp);
                         }
                         if (set_dragging) {
                             settings_scroll_y = clamp_settings_scroll(set_drag_start_scroll - dy, logical_h);
@@ -1945,17 +2314,50 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
             }
         }
 
-        if (act.toggle_bluetooth) {
-            act.toggle_bluetooth = false;
-            bt_enabled = !bt_enabled;
-            if (bt_enabled) {
-                printf("[bt] enabling bluetooth\n");
-                (void)system("(sudo -n rfkill unblock bluetooth; sudo -n rc-service bluetooth start) >/dev/null 2>&1 &");
+        if (act.tap_usb) {
+            act.tap_usb = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, NULL, &gp);
+            if (usb_enabled) {
+                hid_gamepad_close(&gp);
+                usb_enabled = false;
+            } else if (bt.connected || bt.discoverable) {
+                prompt_open(&pm, PROMPT_CONFIRM_DISABLE_BT,
+                            "BLUETOOTH IS ACTIVE", "DISCONNECT BT FIRST?",
+                            "DISCONNECT BT", true, NULL, false, "KEEP BT", false);
             } else {
-                printf("[bt] disabling bluetooth\n");
-                (void)system("(sudo -n rc-service bluetooth stop; sudo -n rfkill block bluetooth) >/dev/null 2>&1 &");
+                hid_gamepad_open(&gp, hid_path);
+                usb_enabled = true;
             }
-            fflush(stdout);
+        }
+        if (act.tap_bluetooth) {
+            act.tap_bluetooth = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, NULL, &gp);
+            if (bt.connected) {
+                prompt_open(&pm, PROMPT_BT_CONNECTED,
+                            "CONNECTED TO", bt.connected_name,
+                            "DISCONNECT", true, NULL, false, "DISMISS", false);
+            } else if (bt.discoverable) {
+                prompt_open(&pm, PROMPT_BT_DISCOVERABLE,
+                            "DISCOVERABLE AS", bt.device_name,
+                            "STOP BT", true, NULL, false, "DISMISS", false);
+            } else if (usb_enabled) {
+                prompt_open(&pm, PROMPT_CONFIRM_DISABLE_USB,
+                            "USB IS CONNECTED", "DISCONNECT USB FIRST?",
+                            "DISCONNECT USB", true, NULL, false, "KEEP USB", false);
+            } else {
+                bt_hid_start_discoverable(&bt);
+                prompt_open(&pm, PROMPT_BT_DISCOVERABLE,
+                            "DISCOVERABLE AS", bt.device_name,
+                            NULL, false, NULL, false, "DISMISS", false);
+            }
+        }
+        if (act.tap_device_name) {
+            act.tap_device_name = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, NULL, &gp);
+            kbd_open(&kbd, "DEVICE NAME", bt.device_name);
         }
         if (act.toggle_theme) {
             act.toggle_theme = false;
@@ -1964,25 +2366,16 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
         if (act.open_poweroff_modal) {
             act.open_poweroff_modal = false;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
-            confirm_shutdown = true;
-        }
-        if (act.cancel_modal) {
-            act.cancel_modal = false;
-            clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
-            confirm_shutdown = false;
-        }
-        if (act.confirm_poweroff) {
-            act.confirm_poweroff = false;
-            do_poweroff = true;
-            act.quit = true;
+            release_all_buttons(grid, settings, NULL, &gp);
+            prompt_open(&pm, PROMPT_POWEROFF,
+                        "SHUT DOWN DEVICE?", NULL,
+                        "SHUT DOWN", true, NULL, false, "CANCEL", false);
         }
 
         if (act.do_rotate) {
             act.do_rotate = false;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
+            release_all_buttons(grid, settings, NULL, &gp);
             if (pending_rot == 90 || pending_rot == 270) {
                 rotation = pending_rot;
             } else {
@@ -2005,12 +2398,11 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
             settings_scroll_y = clamp_settings_scroll(settings_scroll_y, logical_h);
             layout_grid_buttons(grid, logical_w, logical_h, rotation);
             layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
-            layout_modal_buttons(modal, logical_w, logical_h);
         }
 
-        render_frame(renderer, logical_w, logical_h, page, &tel, tel_page,
-                     &cfg, &pager, grid, settings, modal,
-                     confirm_shutdown, light_mode, bt_enabled,
+        render_frame(renderer, logical_w, logical_h, page, &tel, &map, tel_page,
+                     &cfg, &pager, grid, settings, &pm, &kbd,
+                     light_mode, usb_enabled, &bt,
                      settings_scroll_y, &gp, rotation);
         SDL_RenderPresent(renderer);
         fbdev_present(&fb, surface, rotation);
@@ -2028,6 +2420,8 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     if (surface) {
         SDL_DestroySurface(surface);
     }
+    map_data_free(&map);
+    telemetry_rx_close(&tel_rx);
     hid_gamepad_close(&gp);
     fbdev_close(&fb);
     SDL_Quit();
@@ -2115,8 +2509,14 @@ int main(int argc, char **argv) {
     hid_gamepad_t gp;
     hid_gamepad_open(&gp, hid_path);
 
+    telemetry_rx_t tel_rx;
+    telemetry_rx_open(&tel_rx, TELEMETRY_UDP_PORT);
+
     dash_config_t cfg;
     dash_config_load(&cfg, renderer, config_dir);
+
+    map_data_t map;
+    map_data_load(&map, config_dir);
 
     pager_state_t pager;
     memset(&pager, 0, sizeof(pager));
@@ -2124,11 +2524,9 @@ int main(int argc, char **argv) {
 
     ui_button_t grid[GRID_BTN_COUNT];
     ui_button_t settings[SETTINGS_BTN_COUNT];
-    ui_button_t modal[MODAL_BTN_COUNT];
     memset(grid, 0, sizeof(grid));
     sync_grid_from_config(grid, &cfg, pager.current_page);
     init_settings_buttons(settings);
-    init_modal_buttons(modal);
 
     telemetry_t tel = {
         .connected     = false,
@@ -2145,9 +2543,6 @@ int main(int argc, char **argv) {
         .rest_time     = "--:--",
     };
     int tel_page = 0;
-    bool tel_drag_tracking = false;
-    bool tel_drag_swiped = false;
-    float tel_drag_start_x = 0.0f;
     dash_page_t page = PAGE_DASHBOARD;
 
     pointer_state_t pointers[MAX_POINTERS];
@@ -2163,14 +2558,19 @@ int main(int argc, char **argv) {
     }
 
     float settings_scroll_y = 0.0f;
-    bool bt_enabled = false;
+    bool usb_enabled = true;
+    bt_hid_t bt;
+    bt_hid_init(&bt, config_dir);
+    prompt_modal_t pm;
+    memset(&pm, 0, sizeof(pm));
+    touch_kbd_t kbd;
+    memset(&kbd, 0, sizeof(kbd));
 
     int logical_w = win_w;
     int logical_h = win_h;
     compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
     layout_grid_buttons(grid, logical_w, logical_h, rotation);
     layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
-    layout_modal_buttons(modal, logical_w, logical_h);
 
     SDL_Texture *canvas = recreate_canvas(renderer, NULL, logical_w, logical_h, rotation);
     if (rotation != 0 && !canvas) {
@@ -2178,30 +2578,41 @@ int main(int argc, char **argv) {
         compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
         layout_grid_buttons(grid, logical_w, logical_h, rotation);
         layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
-        layout_modal_buttons(modal, logical_w, logical_h);
     }
 
     ui_actions_t act;
     memset(&act, 0, sizeof(act));
     bool light_mode = false;
-    bool confirm_shutdown = false;
+    bool dummy_poweroff = false;
 
     while (!act.quit) {
+        telemetry_packet_t pkt;
+        if (telemetry_rx_poll(&tel_rx, &pkt)) {
+            apply_telemetry_packet(&tel, &pkt);
+            if (map.route_count >= 3) {
+                int local_nav = NAV_NONE;
+                uint32_t local_dist = 0;
+                map_compute_next_turn(&map, tel.truck_x, tel.truck_z, 3000.0f,
+                                      &local_nav, &local_dist);
+                tel.nav_maneuver = local_nav;
+                tel.nav_dist_m = local_dist;
+            }
+        }
+
         if (pager.animating && (float)(SDL_GetTicks() - pager.anim_start_ms) >= SLIDE_ANIM_MS) {
             pager.animating = false;
         }
 
         ui_button_t *active_btns = NULL;
         int active_count = 0;
-        if (confirm_shutdown) {
-            active_btns = modal;
-            active_count = MODAL_BTN_COUNT;
-        } else if (page == PAGE_BUTTONS) {
-            active_btns = grid;
-            active_count = GRID_BTN_COUNT;
-        } else if (page == PAGE_SETTINGS) {
-            active_btns = settings;
-            active_count = SETTINGS_BTN_COUNT;
+        if (!pm.active && !kbd.active) {
+            if (page == PAGE_BUTTONS) {
+                active_btns = grid;
+                active_count = GRID_BTN_COUNT;
+            } else if (page == PAGE_SETTINGS) {
+                active_btns = settings;
+                active_count = SETTINGS_BTN_COUNT;
+            }
         }
 
         SDL_Event e;
@@ -2218,12 +2629,11 @@ int main(int argc, char **argv) {
                 settings_scroll_y = clamp_settings_scroll(settings_scroll_y, logical_h);
                 layout_grid_buttons(grid, logical_w, logical_h, rotation);
                 layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
-                layout_modal_buttons(modal, logical_w, logical_h);
                 canvas = recreate_canvas(renderer, canvas, logical_w, logical_h, rotation);
                 break;
 
             case SDL_EVENT_MOUSE_WHEEL:
-                if (!confirm_shutdown && page == PAGE_SETTINGS) {
+                if (!pm.active && !kbd.active && page == PAGE_SETTINGS) {
                     settings_scroll_y = clamp_settings_scroll(settings_scroll_y - e.wheel.y * 40.0f, logical_h);
                     layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
                 }
@@ -2236,12 +2646,28 @@ int main(int argc, char **argv) {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     float lx, ly;
                     map_to_logical(e.button.x, e.button.y, win_w, win_h, rotation, &lx, &ly);
-                    if (!confirm_shutdown) {
+                    if (kbd.active) {
+                        int kret = kbd_handle_tap(&kbd, logical_w, logical_h, lx, ly);
+                        if (kret == 1 && kbd.buf[0] != '\0') {
+                            bt_hid_save_name(&bt, kbd.buf);
+                        }
+                        break;
+                    }
+                    if (pm.active) {
+                        bool on_left = sidebar_on_left(rotation);
+                        int slot = prompt_hit_test(&pm, logical_w, logical_h, on_left, lx, ly);
+                        if (slot >= 0) {
+                            handle_prompt_slot(&pm, slot, &usb_enabled, &gp, hid_path,
+                                               &bt, &dummy_poweroff, &act.quit, false);
+                        }
+                        break;
+                    }
+                    {
                         int sb = sidebar_hit_test(logical_w, logical_h, rotation, lx, ly);
                         if (sb >= 0) {
                             if (sb != (int)page) {
                                 clear_pointers(pointers);
-                                release_all_buttons(grid, settings, modal, &gp);
+                                release_all_buttons(grid, settings, NULL, &gp);
                                 page = (dash_page_t)sb;
                             }
                             break;
@@ -2257,7 +2683,7 @@ int main(int argc, char **argv) {
                         if (page == PAGE_BUTTONS) {
                             int vdir = vol_bar_hit_test(logical_w, logical_h, rotation, lx, ly);
                             if (vdir != 0) {
-                                pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                                pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp,
                                            vdir, content_width(logical_w));
                                 break;
                             }
@@ -2311,9 +2737,34 @@ int main(int argc, char **argv) {
                 if (e.key.repeat) {
                     break;
                 }
-                if (confirm_shutdown) {
+                if (kbd.active) {
                     if (e.key.key == SDLK_ESCAPE) {
-                        act.cancel_modal = true;
+                        kbd.active = false;
+                    } else if (e.key.key == SDLK_BACKSPACE) {
+                        size_t len = strlen(kbd.buf);
+                        if (len > 0) {
+                            kbd.buf[len - 1] = '\0';
+                        }
+                    } else if (e.key.key == SDLK_RETURN) {
+                        if (kbd.buf[0] != '\0') {
+                            bt_hid_save_name(&bt, kbd.buf);
+                        }
+                        kbd.active = false;
+                    }
+                    break;
+                }
+                if (pm.active) {
+                    if (e.key.key == SDLK_ESCAPE) {
+                        prompt_close(&pm);
+                    } else if (e.key.key == SDLK_1) {
+                        handle_prompt_slot(&pm, 0, &usb_enabled, &gp, hid_path,
+                                           &bt, &dummy_poweroff, &act.quit, false);
+                    } else if (e.key.key == SDLK_2) {
+                        handle_prompt_slot(&pm, 1, &usb_enabled, &gp, hid_path,
+                                           &bt, &dummy_poweroff, &act.quit, false);
+                    } else if (e.key.key == SDLK_3) {
+                        handle_prompt_slot(&pm, 2, &usb_enabled, &gp, hid_path,
+                                           &bt, &dummy_poweroff, &act.quit, false);
                     }
                     break;
                 }
@@ -2321,25 +2772,25 @@ int main(int argc, char **argv) {
                     act.quit = true;
                 } else if (e.key.key == SDLK_1) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, modal, &gp);
+                    release_all_buttons(grid, settings, NULL, &gp);
                     page = PAGE_DASHBOARD;
                 } else if (e.key.key == SDLK_2) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, modal, &gp);
+                    release_all_buttons(grid, settings, NULL, &gp);
                     page = PAGE_BUTTONS;
                 } else if (e.key.key == SDLK_3) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, modal, &gp);
+                    release_all_buttons(grid, settings, NULL, &gp);
                     page = PAGE_SETTINGS;
                 } else if (e.key.key == SDLK_LEFT && page == PAGE_DASHBOARD) {
                     tel_page = 0;
                 } else if (e.key.key == SDLK_RIGHT && page == PAGE_DASHBOARD) {
                     tel_page = 1;
                 } else if (e.key.key == SDLK_LEFT && page == PAGE_BUTTONS) {
-                    pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                    pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp,
                                -1, content_width(logical_w));
                 } else if (e.key.key == SDLK_RIGHT && page == PAGE_BUTTONS) {
-                    pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                    pager_step(&pager, &cfg, grid, settings, NULL, pointers, &gp,
                                1, content_width(logical_w));
                 } else if (e.key.key == SDLK_UP && page == PAGE_SETTINGS) {
                     settings_scroll_y = clamp_settings_scroll(settings_scroll_y - 48.0f, logical_h);
@@ -2357,11 +2808,50 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (act.toggle_bluetooth) {
-            act.toggle_bluetooth = false;
-            bt_enabled = !bt_enabled;
-            printf("[bt] bluetooth %s (desktop dry-run)\n", bt_enabled ? "ON" : "OFF");
-            fflush(stdout);
+        if (act.tap_usb) {
+            act.tap_usb = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, NULL, &gp);
+            if (usb_enabled) {
+                hid_gamepad_close(&gp);
+                usb_enabled = false;
+            } else if (bt.connected || bt.discoverable) {
+                prompt_open(&pm, PROMPT_CONFIRM_DISABLE_BT,
+                            "BLUETOOTH IS ACTIVE", "DISCONNECT BT FIRST?",
+                            "DISCONNECT BT", true, NULL, false, "KEEP BT", false);
+            } else {
+                hid_gamepad_open(&gp, hid_path);
+                usb_enabled = true;
+            }
+        }
+        if (act.tap_bluetooth) {
+            act.tap_bluetooth = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, NULL, &gp);
+            if (bt.connected) {
+                prompt_open(&pm, PROMPT_BT_CONNECTED,
+                            "CONNECTED TO", bt.connected_name,
+                            "DISCONNECT", true, NULL, false, "DISMISS", false);
+            } else if (bt.discoverable) {
+                prompt_open(&pm, PROMPT_BT_DISCOVERABLE,
+                            "DISCOVERABLE AS", bt.device_name,
+                            "STOP BT", true, NULL, false, "DISMISS", false);
+            } else if (usb_enabled) {
+                prompt_open(&pm, PROMPT_CONFIRM_DISABLE_USB,
+                            "USB IS CONNECTED", "DISCONNECT USB FIRST?",
+                            "DISCONNECT USB", true, NULL, false, "KEEP USB", false);
+            } else {
+                bt_hid_start_discoverable(&bt);
+                prompt_open(&pm, PROMPT_BT_DISCOVERABLE,
+                            "DISCOVERABLE AS", bt.device_name,
+                            NULL, false, NULL, false, "DISMISS", false);
+            }
+        }
+        if (act.tap_device_name) {
+            act.tap_device_name = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, NULL, &gp);
+            kbd_open(&kbd, "DEVICE NAME", bt.device_name);
         }
         if (act.toggle_theme) {
             act.toggle_theme = false;
@@ -2370,42 +2860,30 @@ int main(int argc, char **argv) {
         if (act.open_poweroff_modal) {
             act.open_poweroff_modal = false;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
-            confirm_shutdown = true;
+            release_all_buttons(grid, settings, NULL, &gp);
+            prompt_open(&pm, PROMPT_POWEROFF,
+                        "SHUT DOWN DEVICE?", NULL,
+                        "SHUT DOWN", true, NULL, false, "CANCEL", false);
         }
-        if (act.cancel_modal) {
-            act.cancel_modal = false;
-            clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
-            confirm_shutdown = false;
-        }
-        if (act.confirm_poweroff) {
-            act.confirm_poweroff = false;
-            printf("[power] shutdown requested (desktop dry-run)\n");
-            fflush(stdout);
-            clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
-            confirm_shutdown = false;
-        }
+        (void)dummy_poweroff;
 
         if (act.do_rotate) {
             act.do_rotate = false;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, modal, &gp);
+            release_all_buttons(grid, settings, NULL, &gp);
             rotation = (rotation == 270) ? 90 : 270;
             compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
             settings_scroll_y = clamp_settings_scroll(settings_scroll_y, logical_h);
             layout_grid_buttons(grid, logical_w, logical_h, rotation);
             layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
-            layout_modal_buttons(modal, logical_w, logical_h);
             canvas = recreate_canvas(renderer, canvas, logical_w, logical_h, rotation);
         }
 
         if (rotation != 0 && canvas) {
             SDL_SetRenderTarget(renderer, canvas);
-            render_frame(renderer, logical_w, logical_h, page, &tel, tel_page,
-                         &cfg, &pager, grid, settings, modal,
-                         confirm_shutdown, light_mode, bt_enabled,
+            render_frame(renderer, logical_w, logical_h, page, &tel, &map, tel_page,
+                         &cfg, &pager, grid, settings, &pm, &kbd,
+                         light_mode, usb_enabled, &bt,
                          settings_scroll_y, &gp, rotation);
             SDL_SetRenderTarget(renderer, NULL);
             set_color(renderer, g_theme->bg);
@@ -2419,9 +2897,9 @@ int main(int argc, char **argv) {
             SDL_RenderTextureRotated(renderer, canvas, NULL, &dst,
                                      (double)rotation, NULL, SDL_FLIP_NONE);
         } else {
-            render_frame(renderer, logical_w, logical_h, page, &tel, tel_page,
-                         &cfg, &pager, grid, settings, modal,
-                         confirm_shutdown, light_mode, bt_enabled,
+            render_frame(renderer, logical_w, logical_h, page, &tel, &map, tel_page,
+                         &cfg, &pager, grid, settings, &pm, &kbd,
+                         light_mode, usb_enabled, &bt,
                          settings_scroll_y, &gp, rotation);
         }
 
@@ -2433,6 +2911,8 @@ int main(int argc, char **argv) {
     if (canvas) {
         SDL_DestroyTexture(canvas);
     }
+    map_data_free(&map);
+    telemetry_rx_close(&tel_rx);
     hid_gamepad_close(&gp);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

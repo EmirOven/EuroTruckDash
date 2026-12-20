@@ -49,6 +49,10 @@ if [ -e "$CURSOR_BLINK" ]; then
     echo 0 | sudo -n tee "$CURSOR_BLINK" >/dev/null 2>&1 || true
 fi
 
+if command -v rc-service >/dev/null 2>&1 && ! pidof bluetoothd >/dev/null 2>&1; then
+    sudo -n rc-service bluetooth restart >/dev/null 2>&1 || true
+fi
+
 if [ -w /dev/tty1 ]; then
     printf '\033[?25l' > /dev/tty1 2>/dev/null || true
 fi

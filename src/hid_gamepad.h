@@ -10,6 +10,7 @@
 
 typedef struct {
     int fd;
+    int bt_udp_fd;
     bool dry_run;
     char device_path[128];
     uint16_t buttons;
