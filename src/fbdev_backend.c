@@ -369,13 +369,19 @@ bool fbdev_poll_touch(fbdev_backend_t *fb) {
     return changed || dirty;
 }
 
-bool fbdev_poll_menu_keys(fbdev_backend_t *fb, int *page_event) {
-    if (!fb || !page_event || fb->key_fd_count <= 0) {
+bool fbdev_poll_menu_keys(fbdev_backend_t *fb, int *page_event, int *vol_event) {
+    if (page_event) {
+        *page_event = -1;
+    }
+    if (vol_event) {
+        *vol_event = 0;
+    }
+    if (!fb || fb->key_fd_count <= 0) {
         return false;
     }
 
     struct input_event evs[32];
-    bool switched = false;
+    bool got_event = false;
 
     for (int d = 0; d < fb->key_fd_count; d++) {
         int fd = fb->key_fds[d];
@@ -396,21 +402,32 @@ bool fbdev_poll_menu_keys(fbdev_backend_t *fb, int *page_event) {
                 if (ev->type != EV_KEY || ev->value != 1) {
                     continue;
                 }
-                if (ev->code == KEY_POWER || ev->code == KEY_END) {
-                    *page_event = 0; /* Top button -> Dashboard */
-                    switched = true;
-                } else if (ev->code == KEY_HOME) {
-                    *page_event = 1; /* Middle button -> Buttons */
-                    switched = true;
-                } else if (ev->code == KEY_SEND) {
-                    *page_event = 2; /* Bottom button -> Settings */
-                    switched = true;
+                if (page_event) {
+                    if (ev->code == KEY_POWER || ev->code == KEY_END) {
+                        *page_event = 0; /* Top button -> Dashboard */
+                        got_event = true;
+                    } else if (ev->code == KEY_HOME) {
+                        *page_event = 1; /* Middle button -> Buttons */
+                        got_event = true;
+                    } else if (ev->code == KEY_SEND) {
+                        *page_event = 2; /* Bottom button -> Settings */
+                        got_event = true;
+                    }
+                }
+                if (vol_event) {
+                    if (ev->code == KEY_VOLUMEUP) {
+                        *vol_event = 1;
+                        got_event = true;
+                    } else if (ev->code == KEY_VOLUMEDOWN) {
+                        *vol_event = -1;
+                        got_event = true;
+                    }
                 }
             }
         }
     }
 
-    return switched;
+    return got_event;
 }
 
 static bool read_iio_int(const char *path, int *out_val) {
@@ -435,12 +452,18 @@ static bool read_iio_int(const char *path, int *out_val) {
 }
 
 bool fbdev_poll_accel_rotation(int current_rot, int *out_rot) {
-    static const int THRESHOLD = 120; /* ~0.47g for bma023 (~256 raw = 1g) */
+    static const int THRESHOLD = 160;   /* ~0.62g for bma023 (~256 raw = 1g) */
+    static const int HOLD_POLLS = 3;    /* ~750ms sustained tilt (called every 250ms) */
+    static int pending_rot = -1;
+    static int hold_count = 0;
+
     int ax = 0;
     int ay = 0;
 
     if (!read_iio_int("/sys/bus/iio/devices/iio:device0/in_accel_x_raw", &ax) ||
         !read_iio_int("/sys/bus/iio/devices/iio:device0/in_accel_y_raw", &ay)) {
+        pending_rot = -1;
+        hold_count = 0;
         return false;
     }
 
@@ -453,14 +476,32 @@ bool fbdev_poll_accel_rotation(int current_rot, int *out_rot) {
     } else if (abs_x >= THRESHOLD && abs_x > abs_y) {
         next_rot = (ax > 0) ? 270 : 90;
     } else {
+        pending_rot = -1;
+        hold_count = 0;
         return false;
     }
 
-    if (next_rot != current_rot) {
-        printf("[accel] x=%d y=%d -> rot=%d\n", ax, ay, next_rot);
-        fflush(stdout);
-        *out_rot = next_rot;
-        return true;
+    if (next_rot == current_rot) {
+        pending_rot = -1;
+        hold_count = 0;
+        return false;
     }
-    return false;
+
+    if (next_rot != pending_rot) {
+        pending_rot = next_rot;
+        hold_count = 1;
+        return false;
+    }
+
+    hold_count++;
+    if (hold_count < HOLD_POLLS) {
+        return false;
+    }
+
+    hold_count = 0;
+    pending_rot = -1;
+    printf("[accel] x=%d y=%d -> rot=%d\n", ax, ay, next_rot);
+    fflush(stdout);
+    *out_rot = next_rot;
+    return true;
 }

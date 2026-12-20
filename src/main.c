@@ -1,3 +1,4 @@
+#include "button_config.h"
 #include "fbdev_backend.h"
 #include "hid_gamepad.h"
 
@@ -16,16 +17,27 @@
 #define MAX_POINTERS       10
 
 #define SIDEBAR_W          56.0f
-#define TOP_BAR_H          64.0f
+#define TOP_BAR_H          68.0f
+#define VOL_BAR_H          26.0f
+#define SWIPE_THRESHOLD_PX 28.0f
+#define SLIDE_ANIM_MS      160.0f
 
-#define GRID_COLS          4
-#define GRID_ROWS          3
-#define GRID_BTN_COUNT     (GRID_COLS * GRID_ROWS) /* 12 generic joypad buttons */
-#define SETTINGS_BTN_COUNT 2 /* ROTATE, EXIT */
-#define MAX_BUTTONS        GRID_BTN_COUNT
+#define SETTINGS_BTN_COUNT   4 /* BLUETOOTH, THEME, EXIT, POWER OFF */
+#define SET_TOTAL_ROWS       5 /* USB HID + 4 interactive rows */
+#define MODAL_BTN_COUNT      2 /* CANCEL, SHUT DOWN */
+#define MAX_BUTTONS          GRID_BTN_COUNT
 
-#define ACTION_EXIT       (-1)
-#define ACTION_ROTATE     (-2)
+#define SET_HEADER_H         56.0f
+#define SET_ROW_H            106.0f
+#define SET_DRAG_THRESH_PX   18.0f
+
+#define ACTION_EXIT          (-1)
+#define ACTION_ROTATE        (-2)
+#define ACTION_THEME         (-3)
+#define ACTION_POWEROFF      (-4)
+#define ACTION_MODAL_CANCEL  (-5)
+#define ACTION_MODAL_CONFIRM (-6)
+#define ACTION_BLUETOOTH     (-7)
 
 typedef enum {
     PAGE_DASHBOARD = 0,
@@ -33,17 +45,46 @@ typedef enum {
     PAGE_SETTINGS  = 2,
 } dash_page_t;
 
-/* Clean flat monochrome palette with minimal purposeful color accents */
-static const SDL_Color COL_BG          = {  10,  10,  10, 255 };
-static const SDL_Color COL_SURFACE     = {  20,  20,  20, 255 };
-static const SDL_Color COL_BORDER      = {  58,  58,  58, 255 };
-static const SDL_Color COL_TEXT_MUTED  = { 136, 136, 136, 255 };
-static const SDL_Color COL_TEXT_PRI    = { 235, 235, 235, 255 };
-static const SDL_Color COL_TEXT_INV    = {  10,  10,  10, 255 };
-static const SDL_Color COL_BTN_PRESSED = { 232, 232, 232, 255 };
-static const SDL_Color COL_ACCENT_AMB  = { 245, 158,  11, 255 };
-static const SDL_Color COL_ACCENT_GRN  = {  34, 197,  94, 255 };
-static const SDL_Color COL_ACCENT_RED  = { 220,  38,  38, 255 };
+typedef struct {
+    SDL_Color bg;
+    SDL_Color surface;
+    SDL_Color border;
+    SDL_Color text_muted;
+    SDL_Color text_pri;
+    SDL_Color text_inv;
+    SDL_Color btn_pressed;
+    SDL_Color accent_amb;
+    SDL_Color accent_grn;
+    SDL_Color accent_red;
+} theme_t;
+
+static const theme_t THEME_DARK = {
+    .bg          = {  10,  10,  10, 255 },
+    .surface     = {  20,  20,  20, 255 },
+    .border      = {  58,  58,  58, 255 },
+    .text_muted  = { 136, 136, 136, 255 },
+    .text_pri    = { 235, 235, 235, 255 },
+    .text_inv    = {  10,  10,  10, 255 },
+    .btn_pressed = { 232, 232, 232, 255 },
+    .accent_amb  = { 245, 158,  11, 255 },
+    .accent_grn  = {  34, 197,  94, 255 },
+    .accent_red  = { 220,  38,  38, 255 },
+};
+
+static const theme_t THEME_LIGHT = {
+    .bg          = { 242, 242, 242, 255 },
+    .surface     = { 228, 228, 228, 255 },
+    .border      = { 160, 160, 160, 255 },
+    .text_muted  = {  96,  96,  96, 255 },
+    .text_pri    = {  17,  17,  17, 255 },
+    .text_inv    = { 242, 242, 242, 255 },
+    .btn_pressed = {  24,  24,  24, 255 },
+    .accent_amb  = { 217, 119,   6, 255 },
+    .accent_grn  = {  22, 163,  74, 255 },
+    .accent_red  = { 200,  30,  30, 255 },
+};
+
+static const theme_t *g_theme = &THEME_DARK;
 
 typedef struct {
     SDL_FRect rect;
@@ -60,17 +101,63 @@ typedef struct {
 } pointer_state_t;
 
 typedef struct {
+    bool connected;
     int speed_kmh;
     int rpm;
     int rpm_max;
+    int gear;          /* 0 = N, <0 = R1/R2..., >0 = forward gear */
     char game_time[16];
+    int fuel_pct;      /* 0..100, -1 = unknown */
+    /* All ETS2 dashboard telltale lights */
+    bool blinker_left;
+    bool blinker_right;
+    bool park_brake;
+    bool cruise_on;
+    int cruise_speed_kmh; /* 0 = unset/off */
+    bool acc_on;          /* adaptive cruise control */
+    bool lane_assist_on;  /* lane keeping / lane control */
+    bool lights_on;       /* low beam */
+    bool high_beam;
+    bool beacon_on;
+    bool hazard_on;
+    bool retarder_on;
+    bool diff_lock;
+    bool lift_axle;
+    bool warning_on;   /* air / battery / oil / engine / low fuel */
+    /* Drive info (page 2 of right telemetry panel) */
+    int trip_km;       /* -1 = unknown */
+    int range_km;      /* -1 = unknown */
+    float avg_fuel;    /* L/100km, -1 = unknown */
+    char eta[16];
+    char rest_time[16];
 } telemetry_t;
 
+typedef struct {
+    int current_page;
+    int anim_from_page;
+    bool animating;
+    Uint64 anim_start_ms;
+    float anim_start_offset; /* px offset for current_page at animation start */
+    float anim_from_offset;  /* px offset for anim_from_page at animation start */
+    float drag_dx;           /* live swipe offset while dragging */
+    bool swipe_tracking;
+    bool swipe_dragging;
+    float swipe_start_x;
+    float swipe_start_y;
+    int swipe_finger_id;
+} pager_state_t;
+
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_reload = 0;
 
 static void handle_signal(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static void handle_reload(int sig) {
+    (void)sig;
+    g_reload = 1;
 }
 
 static void set_color(SDL_Renderer *r, SDL_Color c) {
@@ -126,6 +213,204 @@ static void draw_filled_circle(SDL_Renderer *r, float cx, float cy, float radius
     }
 }
 
+static void draw_circle_outline(SDL_Renderer *r, float cx, float cy, float radius,
+                                float thickness, SDL_Color col) {
+    const int segs = 24;
+    for (int i = 0; i < segs; i++) {
+        float a0 = (float)i * (6.2831853f / (float)segs);
+        float a1 = (float)(i + 1) * (6.2831853f / (float)segs);
+        draw_thick_line(r,
+                        cx + cosf(a0) * radius, cy + sinf(a0) * radius,
+                        cx + cosf(a1) * radius, cy + sinf(a1) * radius,
+                        thickness, col);
+    }
+}
+
+static void draw_arc(SDL_Renderer *r, float cx, float cy, float radius,
+                     float a_start, float a_end, float thickness, SDL_Color col) {
+    const int segs = 16;
+    for (int i = 0; i < segs; i++) {
+        float t0 = (float)i / (float)segs;
+        float t1 = (float)(i + 1) / (float)segs;
+        float a0 = a_start + (a_end - a_start) * t0;
+        float a1 = a_start + (a_end - a_start) * t1;
+        draw_thick_line(r,
+                        cx + cosf(a0) * radius, cy + sinf(a0) * radius,
+                        cx + cosf(a1) * radius, cy + sinf(a1) * radius,
+                        thickness, col);
+    }
+}
+
+static void draw_text_centered(SDL_Renderer *r, const char *text,
+                               float cx, float cy, float scale, SDL_Color col);
+
+/* Telltale 1: Parking brake — circle with P flanked by brake shoe arcs */
+static void draw_telltale_park(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    draw_circle_outline(r, cx, cy, s * 0.34f, t, col);
+    draw_arc(r, cx, cy, s * 0.50f, -0.82f, 0.82f, t, col);
+    draw_arc(r, cx, cy, s * 0.50f, 3.1415926f - 0.82f, 3.1415926f + 0.82f, t, col);
+    draw_text_centered(r, "P", cx + 0.5f, cy + 0.5f, 1.35f, col);
+}
+
+/* Telltale 2: Cruise control — gauge arc with needle and small tick */
+static void draw_telltale_cruise(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float r_dial = s * 0.42f;
+    draw_arc(r, cx, cy + s * 0.08f, r_dial, 2.40f, 6.2831853f + 0.74f, t, col);
+    float py = cy + s * 0.08f;
+    draw_filled_circle(r, cx, py, 2.2f, col);
+    draw_thick_line(r, cx, py, cx + r_dial * 0.62f, py - r_dial * 0.55f, 2.0f, col);
+    float ax = cx + r_dial * 0.72f;
+    float ay = py - r_dial * 0.88f;
+    draw_filled_tri(r, ax, ay, ax - 5.0f, ay - 1.5f, ax + 1.5f, ay - 6.0f, col);
+}
+
+/* Lane control / lane-keeping assist icon: two converging lane lines + center vehicle bar */
+static void draw_telltale_lane(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float top_y = cy - s * 0.42f;
+    float bot_y = cy + s * 0.42f;
+    /* Outer converging lane lines */
+    draw_thick_line(r, cx - s * 0.46f, bot_y, cx - s * 0.18f, top_y, t, col);
+    draw_thick_line(r, cx + s * 0.46f, bot_y, cx + s * 0.18f, top_y, t, col);
+    /* Simple truck/car silhouette in center */
+    SDL_FRect body = { cx - s * 0.13f, cy - s * 0.08f, s * 0.26f, s * 0.28f };
+    set_color(r, col);
+    SDL_RenderFillRect(r, &body);
+}
+
+/* Telltale 3: Low beam headlights — D-shaped lamp + 3 angled rays */
+static void draw_telltale_lights(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float dome_x = cx - s * 0.02f;
+    float rad = s * 0.34f;
+    draw_thick_line(r, dome_x, cy - rad, dome_x, cy + rad, t, col);
+    draw_arc(r, dome_x, cy, rad, 1.5707963f, 4.7123889f, t, col);
+    float rx0 = dome_x + s * 0.14f;
+    float rx1 = dome_x + s * 0.48f;
+    draw_thick_line(r, rx0, cy - rad * 0.68f, rx1, cy - rad * 0.42f, t, col);
+    draw_thick_line(r, rx0, cy - rad * 0.06f, rx1, cy + rad * 0.20f, t, col);
+    draw_thick_line(r, rx0, cy + rad * 0.56f, rx1, cy + rad * 0.82f, t, col);
+}
+
+/* Telltale 4: High beam headlights — D-shaped lamp + 3 horizontal rays */
+static void draw_telltale_highbeam(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float dome_x = cx - s * 0.02f;
+    float rad = s * 0.34f;
+    draw_thick_line(r, dome_x, cy - rad, dome_x, cy + rad, t, col);
+    draw_arc(r, dome_x, cy, rad, 1.5707963f, 4.7123889f, t, col);
+    float rx0 = dome_x + s * 0.14f;
+    float rx1 = dome_x + s * 0.48f;
+    draw_thick_line(r, rx0, cy - rad * 0.65f, rx1, cy - rad * 0.65f, t, col);
+    draw_thick_line(r, rx0, cy, rx1, cy, t, col);
+    draw_thick_line(r, rx0, cy + rad * 0.65f, rx1, cy + rad * 0.65f, t, col);
+}
+
+/* Telltale 5: Blinker arrow */
+static void draw_telltale_blinker(SDL_Renderer *r, float cx, float cy, float s,
+                                  bool point_right, SDL_Color col) {
+    float dir = point_right ? 1.0f : -1.0f;
+    float tip_x = cx + dir * s * 0.46f;
+    float mid_x = cx + dir * s * 0.04f;
+    float back_x = cx - dir * s * 0.42f;
+    draw_filled_tri(r, tip_x, cy, mid_x, cy - s * 0.36f, mid_x, cy + s * 0.36f, col);
+    SDL_FRect stem = {
+        point_right ? back_x : mid_x,
+        cy - s * 0.16f,
+        s * 0.46f,
+        s * 0.32f
+    };
+    set_color(r, col);
+    SDL_RenderFillRect(r, &stem);
+}
+
+/* Telltale 6: Beacon / rotating warning light */
+static void draw_telltale_beacon(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float base_y = cy + s * 0.32f;
+    draw_thick_line(r, cx - s * 0.34f, base_y, cx + s * 0.34f, base_y, t, col);
+    draw_arc(r, cx, base_y, s * 0.24f, 3.1415926f, 6.2831853f, t, col);
+    draw_thick_line(r, cx, base_y - s * 0.34f, cx, base_y - s * 0.56f, t, col);
+    draw_thick_line(r, cx - s * 0.26f, base_y - s * 0.26f, cx - s * 0.42f, base_y - s * 0.42f, t, col);
+    draw_thick_line(r, cx + s * 0.26f, base_y - s * 0.26f, cx + s * 0.42f, base_y - s * 0.42f, t, col);
+}
+
+/* Telltale 7: Hazard (double triangle) */
+static void draw_telltale_hazard(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float top_y = cy - s * 0.40f;
+    float bot_y = cy + s * 0.36f;
+    float hw = s * 0.46f;
+    draw_thick_line(r, cx, top_y, cx - hw, bot_y, t, col);
+    draw_thick_line(r, cx - hw, bot_y, cx + hw, bot_y, t, col);
+    draw_thick_line(r, cx + hw, bot_y, cx, top_y, t, col);
+    float it = cy - s * 0.14f;
+    float ib = cy + s * 0.22f;
+    float ihw = s * 0.22f;
+    draw_thick_line(r, cx, it, cx - ihw, ib, t, col);
+    draw_thick_line(r, cx - ihw, ib, cx + ihw, ib, t, col);
+    draw_thick_line(r, cx + ihw, ib, cx, it, t, col);
+}
+
+/* Telltale 8: Retarder / engine brake */
+static void draw_telltale_retarder(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    draw_circle_outline(r, cx, cy, s * 0.36f, t, col);
+    draw_arc(r, cx, cy, s * 0.50f, -0.78f, 0.78f, t, col);
+    draw_arc(r, cx, cy, s * 0.50f, 3.1415926f - 0.78f, 3.1415926f + 0.78f, t, col);
+    draw_text_centered(r, "R", cx + 0.5f, cy + 0.5f, 1.25f, col);
+}
+
+/* Telltale 9: Differential lock (wheels + axle + X) */
+static void draw_telltale_difflock(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float w = s * 0.16f;
+    float h = s * 0.34f;
+    SDL_FRect wl = { cx - s * 0.44f, cy - h * 0.5f, w, h };
+    SDL_FRect wr = { cx + s * 0.44f - w, cy - h * 0.5f, w, h };
+    set_color(r, col);
+    SDL_RenderFillRect(r, &wl);
+    SDL_RenderFillRect(r, &wr);
+    draw_thick_line(r, cx - s * 0.28f, cy, cx + s * 0.28f, cy, t, col);
+    draw_thick_line(r, cx - s * 0.14f, cy - s * 0.18f, cx + s * 0.14f, cy + s * 0.18f, t, col);
+    draw_thick_line(r, cx - s * 0.14f, cy + s * 0.18f, cx + s * 0.14f, cy - s * 0.18f, t, col);
+}
+
+/* Telltale 10: Lift axle (axle + up arrow) */
+static void draw_telltale_liftaxle(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.0f;
+    float wheel_y = cy + s * 0.18f;
+    draw_thick_line(r, cx - s * 0.44f, wheel_y, cx + s * 0.44f, wheel_y, t, col);
+    draw_circle_outline(r, cx - s * 0.28f, wheel_y, s * 0.14f, t, col);
+    draw_circle_outline(r, cx + s * 0.28f, wheel_y, s * 0.14f, t, col);
+    draw_thick_line(r, cx, cy + s * 0.04f, cx, cy - s * 0.34f, t, col);
+    draw_filled_tri(r, cx, cy - s * 0.44f, cx - s * 0.16f, cy - s * 0.20f, cx + s * 0.16f, cy - s * 0.20f, col);
+}
+
+/* Telltale 11: General warning — triangle outline with exclamation mark */
+static void draw_telltale_warn(SDL_Renderer *r, float cx, float cy, float s, SDL_Color col) {
+    float t = 2.2f;
+    float top_y = cy - s * 0.42f;
+    float bot_y = cy + s * 0.38f;
+    float half_w = s * 0.46f;
+    draw_thick_line(r, cx, top_y, cx - half_w, bot_y, t, col);
+    draw_thick_line(r, cx - half_w, bot_y, cx + half_w, bot_y, t, col);
+    draw_thick_line(r, cx + half_w, bot_y, cx, top_y, t, col);
+    draw_thick_line(r, cx, cy - s * 0.14f, cx, cy + s * 0.12f, 2.4f, col);
+    draw_filled_circle(r, cx, cy + s * 0.25f, 1.8f, col);
+}
+
+static void draw_chevron(SDL_Renderer *r, float cx, float cy, float size,
+                         bool point_right, SDL_Color col) {
+    float dir = point_right ? 1.0f : -1.0f;
+    float x_back = cx - dir * size * 0.35f;
+    float x_tip  = cx + dir * size * 0.35f;
+    draw_thick_line(r, x_back, cy - size * 0.55f, x_tip, cy, 2.0f, col);
+    draw_thick_line(r, x_tip, cy, x_back, cy + size * 0.55f, 2.0f, col);
+}
+
 /* Top icon: GPS navigation arrow pointing up-right */
 static void draw_icon_gps(SDL_Renderer *r, float cx, float cy, float size, SDL_Color col) {
     float tip_x  = cx + size * 0.44f;
@@ -170,16 +455,13 @@ static void draw_icon_wrench(SDL_Renderer *r, float cx, float cy, float size,
     float hx1 = cx + size * 0.16f;
     float hy1 = cy - size * 0.16f;
 
-    /* Handle */
     draw_thick_line(r, hx0, hy0, hx1, hy1, 5.5f, fg);
     draw_filled_circle(r, hx0, hy0, 2.75f, fg);
 
-    /* Head */
     float head_x = cx + size * 0.20f;
     float head_y = cy - size * 0.20f;
     draw_filled_circle(r, head_x, head_y, size * 0.26f, fg);
 
-    /* Open jaw notch cut out using slot background color */
     float nx0 = head_x + size * 0.04f;
     float ny0 = head_y - size * 0.04f;
     float nx1 = head_x + size * 0.30f;
@@ -189,6 +471,9 @@ static void draw_icon_wrench(SDL_Renderer *r, float cx, float cy, float size,
 
 static void draw_text_centered(SDL_Renderer *r, const char *text,
                                float cx, float cy, float scale, SDL_Color col) {
+    if (!text || text[0] == '\0') {
+        return;
+    }
     float text_w = (float)strlen(text) * 8.0f * scale;
     float text_h = 8.0f * scale;
     float x = (cx - text_w * 0.5f) / scale;
@@ -262,6 +547,10 @@ static bool sidebar_on_left(int rotation) {
     return (rotation == 270);
 }
 
+static bool vol_bar_on_top(int rotation) {
+    return (rotation == 270);
+}
+
 static float content_x(int rotation) {
     return sidebar_on_left(rotation) ? SIDEBAR_W : 0.0f;
 }
@@ -271,40 +560,73 @@ static float content_width(int logical_w) {
     return cw > 100.0f ? cw : (float)logical_w;
 }
 
+static float grid_viewport_y(int rotation) {
+    return vol_bar_on_top(rotation) ? VOL_BAR_H : 0.0f;
+}
+
+static float grid_viewport_h(int logical_h) {
+    float h = (float)logical_h - VOL_BAR_H;
+    return h > 60.0f ? h : (float)logical_h;
+}
+
 static int sidebar_slot_to_page(int slot, bool on_left) {
     return on_left ? (2 - slot) : slot;
 }
 
-static void init_grid_buttons(ui_button_t *grid) {
-    for (int i = 0; i < GRID_BTN_COUNT; i++) {
-        snprintf(grid[i].label, sizeof(grid[i].label), "BTN %d", i + 1);
-        grid[i].hid_button = i;
-        grid[i].pressed = false;
-    }
-}
-
 static void init_settings_buttons(ui_button_t *settings) {
-    snprintf(settings[0].label, sizeof(settings[0].label), "ROTATE");
-    settings[0].hid_button = ACTION_ROTATE;
+    snprintf(settings[0].label, sizeof(settings[0].label), "BLUETOOTH");
+    settings[0].hid_button = ACTION_BLUETOOTH;
     settings[0].pressed = false;
 
-    snprintf(settings[1].label, sizeof(settings[1].label), "EXIT");
-    settings[1].hid_button = ACTION_EXIT;
+    snprintf(settings[1].label, sizeof(settings[1].label), "THEME");
+    settings[1].hid_button = ACTION_THEME;
     settings[1].pressed = false;
+
+    snprintf(settings[2].label, sizeof(settings[2].label), "EXIT");
+    settings[2].hid_button = ACTION_EXIT;
+    settings[2].pressed = false;
+
+    snprintf(settings[3].label, sizeof(settings[3].label), "POWER OFF");
+    settings[3].hid_button = ACTION_POWEROFF;
+    settings[3].pressed = false;
+}
+
+static void init_modal_buttons(ui_button_t *modal) {
+    snprintf(modal[0].label, sizeof(modal[0].label), "CANCEL");
+    modal[0].hid_button = ACTION_MODAL_CANCEL;
+    modal[0].pressed = false;
+
+    snprintf(modal[1].label, sizeof(modal[1].label), "SHUT DOWN");
+    modal[1].hid_button = ACTION_MODAL_CONFIRM;
+    modal[1].pressed = false;
+}
+
+static void sync_grid_from_config(ui_button_t *grid, const dash_config_t *cfg, int page_idx) {
+    if (page_idx < 0 || page_idx >= cfg->page_count) {
+        return;
+    }
+    const btn_page_cfg_t *pg = &cfg->pages[page_idx];
+    for (int i = 0; i < GRID_BTN_COUNT; i++) {
+        snprintf(grid[i].label, sizeof(grid[i].label), "%s", pg->btns[i].label);
+        grid[i].hid_button = pg->btns[i].hid_button;
+        grid[i].pressed = false;
+    }
 }
 
 static void layout_grid_buttons(ui_button_t *grid, int w, int h, int rotation) {
     float ox = content_x(rotation);
     float cw = content_width(w);
+    float vy = grid_viewport_y(rotation);
+    float vh = grid_viewport_h(h);
     float bw = cw / (float)GRID_COLS;
-    float bh = (float)h / (float)GRID_ROWS;
+    float bh = vh / (float)GRID_ROWS;
 
     for (int r = 0; r < GRID_ROWS; r++) {
         for (int c = 0; c < GRID_COLS; c++) {
             int idx = r * GRID_COLS + c;
             grid[idx].rect = (SDL_FRect){
                 ox + (float)c * bw,
-                (float)r * bh,
+                vy + (float)r * bh,
                 bw,
                 bh
             };
@@ -312,15 +634,54 @@ static void layout_grid_buttons(ui_button_t *grid, int w, int h, int rotation) {
     }
 }
 
-static void layout_settings_buttons(ui_button_t *settings, int w, int h, int rotation) {
+static float settings_max_scroll(int h) {
+    float view_h = (float)h - SET_HEADER_H;
+    float total_h = (float)SET_TOTAL_ROWS * SET_ROW_H;
+    return (total_h > view_h) ? (total_h - view_h) : 0.0f;
+}
+
+static float clamp_settings_scroll(float scroll_y, int h) {
+    float max_s = settings_max_scroll(h);
+    if (scroll_y < 0.0f) {
+        return 0.0f;
+    }
+    if (scroll_y > max_s) {
+        return max_s;
+    }
+    return scroll_y;
+}
+
+static void layout_settings_buttons(ui_button_t *settings, int w, int h,
+                                    int rotation, float scroll_y) {
+    (void)h;
     float ox = content_x(rotation);
     float cw = content_width(w);
-    float btn_w = cw * 0.5f;
-    float btn_h = 72.0f;
-    float y = (float)h - btn_h;
 
-    settings[0].rect = (SDL_FRect){ ox, y, btn_w, btn_h };
-    settings[1].rect = (SDL_FRect){ ox + btn_w, y, cw - btn_w, btn_h };
+    /* Row 0 is USB HID (info only); rows 1..4 are BLUETOOTH, THEME, EXIT, POWER OFF */
+    for (int i = 0; i < SETTINGS_BTN_COUNT; i++) {
+        settings[i].rect = (SDL_FRect){
+            ox,
+            SET_HEADER_H + (float)(i + 1) * SET_ROW_H - scroll_y,
+            cw,
+            SET_ROW_H
+        };
+    }
+}
+
+static void layout_modal_buttons(ui_button_t *modal, int w, int h) {
+    float mw = 460.0f;
+    float mh = 220.0f;
+    if (mw > (float)w - 40.0f) {
+        mw = (float)w - 40.0f;
+    }
+    float mx = ((float)w - mw) * 0.5f;
+    float my = ((float)h - mh) * 0.5f;
+    float bh = 96.0f;
+    float by = my + mh - bh;
+    float bw = mw * 0.5f;
+
+    modal[0].rect = (SDL_FRect){ mx, by, bw, bh };
+    modal[1].rect = (SDL_FRect){ mx + bw, by, mw - bw, bh };
 }
 
 static int sidebar_hit_test(int w, int h, int rotation, float lx, float ly) {
@@ -338,6 +699,42 @@ static int sidebar_hit_test(int w, int h, int rotation, float lx, float ly) {
         slot = 2;
     }
     return sidebar_slot_to_page(slot, on_left);
+}
+
+static void vol_rocker_bounds(float ox, float cw, int rotation,
+                              float *out_x0, float *out_x1) {
+    /*
+     * Align < and > chevrons with the Wave II physical volume rocker position:
+     *   - At 270 deg: volume rocker is on the top edge toward the earpiece (right).
+     *   - At  90 deg: volume rocker is on the bottom edge toward the earpiece (left).
+     */
+    if (rotation == 270) {
+        *out_x0 = ox + cw * 0.56f;
+        *out_x1 = ox + cw * 0.82f;
+    } else {
+        *out_x0 = ox + cw * 0.18f;
+        *out_x1 = ox + cw * 0.44f;
+    }
+}
+
+/* Returns -1 (prev), +1 (next), or 0 (outside vol bar). */
+static int vol_bar_hit_test(int w, int h, int rotation, float lx, float ly) {
+    float ox = content_x(rotation);
+    float cw = content_width(w);
+    float by = vol_bar_on_top(rotation) ? 0.0f : ((float)h - VOL_BAR_H);
+    if (lx < ox || lx >= ox + cw || ly < by || ly >= by + VOL_BAR_H) {
+        return 0;
+    }
+    float rx0 = 0.0f, rx1 = 0.0f;
+    vol_rocker_bounds(ox, cw, rotation, &rx0, &rx1);
+    float mid = (rx0 + rx1) * 0.5f;
+    if (lx >= rx0 && lx < mid) {
+        return -1;
+    }
+    if (lx >= mid && lx <= rx1) {
+        return 1;
+    }
+    return 0;
 }
 
 static int hit_test(const ui_button_t *buttons, int count, float x, float y) {
@@ -359,7 +756,7 @@ static void clear_pointers(pointer_state_t *pointers) {
 }
 
 static void release_all_buttons(ui_button_t *grid, ui_button_t *settings,
-                                hid_gamepad_t *gp) {
+                                ui_button_t *modal, hid_gamepad_t *gp) {
     bool any_hid = false;
     for (int i = 0; i < GRID_BTN_COUNT; i++) {
         if (grid[i].pressed) {
@@ -370,16 +767,30 @@ static void release_all_buttons(ui_button_t *grid, ui_button_t *settings,
     for (int i = 0; i < SETTINGS_BTN_COUNT; i++) {
         settings[i].pressed = false;
     }
+    if (modal) {
+        for (int i = 0; i < MODAL_BTN_COUNT; i++) {
+            modal[i].pressed = false;
+        }
+    }
     if (any_hid) {
         hid_gamepad_reset(gp);
     }
 }
 
+typedef struct {
+    bool quit;
+    bool do_rotate;
+    bool toggle_theme;
+    bool toggle_bluetooth;
+    bool open_poweroff_modal;
+    bool cancel_modal;
+    bool confirm_poweroff;
+} ui_actions_t;
+
 static void update_page_buttons(ui_button_t *buttons, int btn_count,
                                 const pointer_state_t *pointers,
                                 hid_gamepad_t *gp,
-                                bool *quit,
-                                bool *do_rotate) {
+                                ui_actions_t *act) {
     bool held[MAX_BUTTONS];
     memset(held, 0, sizeof(held));
 
@@ -395,10 +806,17 @@ static void update_page_buttons(ui_button_t *buttons, int btn_count,
             buttons[i].pressed = held[i];
             if (buttons[i].hid_button >= 0) {
                 hid_gamepad_set_button(gp, buttons[i].hid_button, held[i]);
-            } else if (buttons[i].hid_button == ACTION_EXIT && !held[i]) {
-                *quit = true;
-            } else if (buttons[i].hid_button == ACTION_ROTATE && !held[i]) {
-                *do_rotate = true;
+            } else if (!held[i]) {
+                switch (buttons[i].hid_button) {
+                case ACTION_EXIT:          act->quit = true; break;
+                case ACTION_ROTATE:        act->do_rotate = true; break;
+                case ACTION_THEME:         act->toggle_theme = true; break;
+                case ACTION_BLUETOOTH:     act->toggle_bluetooth = true; break;
+                case ACTION_POWEROFF:      act->open_poweroff_modal = true; break;
+                case ACTION_MODAL_CANCEL:  act->cancel_modal = true; break;
+                case ACTION_MODAL_CONFIRM: act->confirm_poweroff = true; break;
+                default: break;
+                }
             }
         }
     }
@@ -422,6 +840,30 @@ static int find_or_alloc_pointer(pointer_state_t *pointers, bool is_mouse,
         }
     }
     return -1;
+}
+
+static void pager_step(pager_state_t *pager, const dash_config_t *cfg,
+                       ui_button_t *grid, ui_button_t *settings,
+                       ui_button_t *modal,
+                       pointer_state_t *pointers, hid_gamepad_t *gp,
+                       int dir, float cw) {
+    int target = pager->current_page + dir;
+    if (target < 0 || target >= cfg->page_count) {
+        return;
+    }
+
+    clear_pointers(pointers);
+    release_all_buttons(grid, settings, modal, gp);
+
+    pager->anim_from_page = pager->current_page;
+    pager->current_page = target;
+    pager->anim_start_offset = (dir > 0) ? cw : -cw;
+    pager->anim_from_offset = (dir > 0) ? -cw : cw;
+    pager->anim_start_ms = SDL_GetTicks();
+    pager->animating = true;
+    pager->drag_dx = 0.0f;
+
+    sync_grid_from_config(grid, cfg, pager->current_page);
 }
 
 static SDL_Texture *recreate_canvas(SDL_Renderer *renderer, SDL_Texture *old,
@@ -454,8 +896,8 @@ static void render_sidebar(SDL_Renderer *r, int w, int h, int rotation, dash_pag
     for (int slot = 0; slot < 3; slot++) {
         int pg = sidebar_slot_to_page(slot, on_left);
         bool active = ((int)page == pg);
-        SDL_Color bg = active ? COL_BTN_PRESSED : COL_SURFACE;
-        SDL_Color fg = active ? COL_TEXT_INV : COL_TEXT_MUTED;
+        SDL_Color bg = active ? g_theme->btn_pressed : g_theme->surface;
+        SDL_Color fg = active ? g_theme->text_inv : g_theme->text_muted;
 
         SDL_FRect rc = { sx, (float)slot * slot_h, sw, slot_h };
         set_color(r, bg);
@@ -472,38 +914,36 @@ static void render_sidebar(SDL_Renderer *r, int w, int h, int rotation, dash_pag
         }
     }
 
-    /* 1px separators */
     float div_x = on_left ? (sx + sw) : sx;
-    set_color(r, COL_BORDER);
+    set_color(r, g_theme->border);
     SDL_RenderLine(r, div_x, 0.0f, div_x, (float)h);
     SDL_RenderLine(r, sx, slot_h, sx + sw, slot_h);
     SDL_RenderLine(r, sx, slot_h * 2.0f, sx + sw, slot_h * 2.0f);
 }
 
 static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
-                                  const telemetry_t *tel) {
-    /* Top telemetry bar: flush full content width, divided by 1px lines */
+                                  const telemetry_t *tel, int tel_page) {
+    /* Top telemetry bar: 5 equal cells (SPEED | RPM | GEAR | TIME | FUEL) */
     SDL_FRect top = { ox, 0.0f, cw, TOP_BAR_H };
-    set_color(r, COL_SURFACE);
+    set_color(r, g_theme->surface);
     SDL_RenderFillRect(r, &top);
 
-    float third = cw / 3.0f;
+    float cell_w = cw / 5.0f;
     char buf[32];
 
-    /* Speedometer */
+    /* 0: Speedometer */
     snprintf(buf, sizeof(buf), "%d", tel->speed_kmh);
-    draw_text_centered(r, buf, ox + third * 0.5f, 24.0f, 3.0f, COL_TEXT_PRI);
-    draw_text_centered(r, "KM/H", ox + third * 0.5f, 49.0f, 1.25f, COL_TEXT_MUTED);
+    draw_text_centered(r, buf, ox + cell_w * 0.5f, 25.0f, 3.0f, g_theme->text_pri);
+    draw_text_centered(r, "KM/H", ox + cell_w * 0.5f, 52.0f, 1.25f, g_theme->text_muted);
 
-    /* RPM counter + simple bar */
-    float rpm_cx = ox + third * 1.5f;
-    snprintf(buf, sizeof(buf), "%d RPM", tel->rpm);
-    draw_text_centered(r, buf, rpm_cx, 23.0f, 2.0f, COL_TEXT_PRI);
-
-    SDL_FRect bar_bg = { ox + third + 18.0f, 42.0f, third - 36.0f, 10.0f };
-    set_color(r, COL_BG);
+    /* 1: RPM counter + thin bar */
+    float rpm_x = ox + cell_w;
+    snprintf(buf, sizeof(buf), "%d", tel->rpm);
+    draw_text_centered(r, buf, rpm_x + cell_w * 0.5f, 22.0f, 2.25f, g_theme->text_pri);
+    SDL_FRect bar_bg = { rpm_x + 12.0f, 40.0f, cell_w - 24.0f, 8.0f };
+    set_color(r, g_theme->bg);
     SDL_RenderFillRect(r, &bar_bg);
-    set_color(r, COL_BORDER);
+    set_color(r, g_theme->border);
     SDL_RenderRect(r, &bar_bg);
     if (tel->rpm > 0 && tel->rpm_max > 0) {
         float frac = (float)tel->rpm / (float)tel->rpm_max;
@@ -516,171 +956,579 @@ static void render_dashboard_page(SDL_Renderer *r, float ox, float cw, int h,
             (bar_bg.w - 2.0f) * frac,
             bar_bg.h - 2.0f
         };
-        set_color(r, frac > 0.85f ? COL_ACCENT_RED : COL_TEXT_PRI);
+        set_color(r, frac > 0.85f ? g_theme->accent_red : g_theme->text_pri);
         SDL_RenderFillRect(r, &bar_fill);
     }
+    draw_text_centered(r, "RPM", rpm_x + cell_w * 0.5f, 58.0f, 1.0f, g_theme->text_muted);
 
-    /* In-game time */
-    draw_text_centered(r, tel->game_time, ox + third * 2.5f, 24.0f, 2.5f, COL_TEXT_PRI);
-    draw_text_centered(r, "TIME", ox + third * 2.5f, 49.0f, 1.25f, COL_TEXT_MUTED);
+    /* 2: Gear */
+    float gear_x = ox + cell_w * 2.0f;
+    if (tel->gear == 0) {
+        snprintf(buf, sizeof(buf), "N");
+    } else if (tel->gear < 0) {
+        snprintf(buf, sizeof(buf), "R%d", -tel->gear);
+    } else {
+        snprintf(buf, sizeof(buf), "%d", tel->gear);
+    }
+    draw_text_centered(r, buf, gear_x + cell_w * 0.5f, 25.0f, 3.0f, g_theme->text_pri);
+    draw_text_centered(r, "GEAR", gear_x + cell_w * 0.5f, 52.0f, 1.25f, g_theme->text_muted);
 
-    /* Main content area flush below top bar */
+    /* 3: In-game time */
+    float time_x = ox + cell_w * 3.0f;
+    draw_text_centered(r, tel->game_time, time_x + cell_w * 0.5f, 25.0f, 2.25f, g_theme->text_pri);
+    draw_text_centered(r, "TIME", time_x + cell_w * 0.5f, 52.0f, 1.25f, g_theme->text_muted);
+
+    /* 4: Fuel + thin bar */
+    float fuel_x = ox + cell_w * 4.0f;
+    if (tel->fuel_pct >= 0) {
+        snprintf(buf, sizeof(buf), "%d%%", tel->fuel_pct);
+    } else {
+        snprintf(buf, sizeof(buf), "--%%");
+    }
+    draw_text_centered(r, buf, fuel_x + cell_w * 0.5f, 22.0f, 2.25f, g_theme->text_pri);
+    SDL_FRect fbar_bg = { fuel_x + 12.0f, 40.0f, cell_w - 24.0f, 8.0f };
+    set_color(r, g_theme->bg);
+    SDL_RenderFillRect(r, &fbar_bg);
+    set_color(r, g_theme->border);
+    SDL_RenderRect(r, &fbar_bg);
+    if (tel->fuel_pct > 0) {
+        float frac = (float)tel->fuel_pct / 100.0f;
+        if (frac > 1.0f) {
+            frac = 1.0f;
+        }
+        SDL_FRect fbar_fill = {
+            fbar_bg.x + 1.0f,
+            fbar_bg.y + 1.0f,
+            (fbar_bg.w - 2.0f) * frac,
+            fbar_bg.h - 2.0f
+        };
+        set_color(r, tel->fuel_pct <= 15 ? g_theme->accent_amb : g_theme->text_pri);
+        SDL_RenderFillRect(r, &fbar_fill);
+    }
+    draw_text_centered(r, "FUEL", fuel_x + cell_w * 0.5f, 58.0f, 1.0f, g_theme->text_muted);
+
+    /* Body below top bar */
     float body_y = TOP_BAR_H;
     float body_h = (float)h - body_y;
-    float map_w = cw * 0.62f;
+    float map_w = cw * 0.58f;
+    float info_x = ox + map_w;
+    float info_w = cw - map_w;
 
     /* Left: Map panel */
     SDL_FRect map_rc = { ox, body_y, map_w, body_h };
-    set_color(r, COL_BG);
+    set_color(r, g_theme->bg);
     SDL_RenderFillRect(r, &map_rc);
-    draw_text_centered(r, "MAP", ox + map_w * 0.5f, body_y + body_h * 0.5f, 2.5f, COL_TEXT_MUTED);
+    draw_text_centered(r, "MAP", ox + map_w * 0.5f, body_y + body_h * 0.5f, 2.5f, g_theme->text_muted);
 
-    /* Right: Placeholder panel */
-    SDL_FRect info_rc = { ox + map_w, body_y, cw - map_w, body_h };
-    set_color(r, COL_SURFACE);
+    /* Right panel: borderless scrollable 2-page telemetry (0 = lights, 1 = drive info) */
+    SDL_FRect info_rc = { info_x, body_y, info_w, body_h };
+    set_color(r, g_theme->surface);
     SDL_RenderFillRect(r, &info_rc);
-    draw_text_centered(r, "NO TELEMETRY",
-                       ox + map_w + (cw - map_w) * 0.5f,
-                       body_y + body_h * 0.5f,
-                       1.5f, COL_TEXT_MUTED);
 
-    /* Crisp 1px dividers */
-    set_color(r, COL_BORDER);
-    SDL_RenderLine(r, ox + third, 0.0f, ox + third, TOP_BAR_H);
-    SDL_RenderLine(r, ox + third * 2.0f, 0.0f, ox + third * 2.0f, TOP_BAR_H);
-    SDL_RenderLine(r, ox, TOP_BAR_H, ox + cw, TOP_BAR_H);
-    SDL_RenderLine(r, ox + map_w, TOP_BAR_H, ox + map_w, (float)h);
-}
+    float dots_h = 28.0f;
+    float inner_h = body_h - dots_h;
 
-static void render_buttons_page(SDL_Renderer *r, float ox, float cw, int h,
-                                const ui_button_t *grid) {
-    /* Fill cells flush */
-    for (int i = 0; i < GRID_BTN_COUNT; i++) {
-        const ui_button_t *b = &grid[i];
-        SDL_Color fill = b->pressed ? COL_BTN_PRESSED : COL_SURFACE;
-        SDL_Color text = b->pressed ? COL_TEXT_INV : COL_TEXT_PRI;
-        set_color(r, fill);
-        SDL_RenderFillRect(r, &b->rect);
+    if (tel_page == 0) {
+        SDL_Color unlit_col = (g_theme == &THEME_LIGHT)
+            ? (SDL_Color){ 185, 185, 185, 255 }
+            : (SDL_Color){  56,  56,  56, 255 };
+        SDL_Color blue_col = { 59, 130, 246, 255 };
 
-        if (b->pressed) {
-            SDL_FRect ind = { b->rect.x, b->rect.y, b->rect.w, 5.0f };
-            set_color(r, COL_ACCENT_AMB);
-            SDL_RenderFillRect(r, &ind);
+        /* Top row inside telemetry panel: Cruise + set speed + ACC (left), Lane control (right) */
+        float assist_h = 56.0f;
+        float assist_cy = body_y + assist_h * 0.5f + 4.0f;
+        SDL_Color cc_col = tel->cruise_on ? g_theme->accent_grn : unlit_col;
+        SDL_Color acc_col = (tel->cruise_on && tel->acc_on) ? g_theme->accent_grn : unlit_col;
+        SDL_Color lane_col = tel->lane_assist_on ? g_theme->accent_grn : unlit_col;
+
+        draw_telltale_cruise(r, info_x + 32.0f, assist_cy, 32.0f, cc_col);
+        if (tel->cruise_speed_kmh > 0) {
+            snprintf(buf, sizeof(buf), "%d", tel->cruise_speed_kmh);
+        } else {
+            snprintf(buf, sizeof(buf), "--");
+        }
+        draw_text_left(r, buf, info_x + 56.0f, assist_cy - 6.0f, 2.0f,
+                       tel->cruise_on ? g_theme->text_pri : unlit_col);
+        draw_text_left(r, "ACC", info_x + 56.0f, assist_cy + 13.0f, 1.0f, acc_col);
+
+        /* Lane control indicator on the right */
+        draw_telltale_lane(r, info_x + info_w - 36.0f, assist_cy, 34.0f, lane_col);
+
+        /* Compact borderless 5x2 grid of remaining 10 ETS2 telltale lights */
+        float grid_y = body_y + assist_h + 12.0f;
+        float grid_h = inner_h - assist_h - 20.0f;
+
+        bool active[10] = {
+            tel->blinker_left,
+            tel->park_brake,
+            tel->blinker_right,
+            tel->lights_on,
+            tel->high_beam,
+            tel->beacon_on,
+            tel->hazard_on,
+            tel->retarder_on,
+            tel->diff_lock,
+            tel->warning_on
+        };
+        SDL_Color lit_col[10] = {
+            g_theme->accent_grn, /* left blinker */
+            g_theme->accent_red, /* park brake */
+            g_theme->accent_grn, /* right blinker */
+            g_theme->accent_grn, /* low beam */
+            blue_col,            /* high beam */
+            g_theme->accent_amb, /* beacon */
+            g_theme->accent_red, /* hazard */
+            g_theme->accent_amb, /* retarder */
+            g_theme->accent_amb, /* diff lock */
+            g_theme->accent_amb  /* warning */
+        };
+
+        const int tcols = 5;
+        const int trows = 2;
+        float pad_x = 8.0f;
+        float tw = (info_w - pad_x * 2.0f) / (float)tcols;
+        float th = grid_h / (float)trows;
+        float icon_s = (tw < th ? tw : th) * 0.56f;
+        if (icon_s > 36.0f) {
+            icon_s = 36.0f;
         }
 
-        draw_text_centered(r, b->label,
-                           b->rect.x + b->rect.w * 0.5f,
-                           b->rect.y + b->rect.h * 0.5f,
-                           2.0f, text);
+        for (int i = 0; i < 10; i++) {
+            int c = i % tcols;
+            int rw = i / tcols;
+            float icx = info_x + pad_x + ((float)c + 0.5f) * tw;
+            float icy = grid_y + ((float)rw + 0.5f) * th;
+            SDL_Color ic = active[i] ? lit_col[i] : unlit_col;
+            switch (i) {
+            case 0: draw_telltale_blinker(r, icx, icy, icon_s * 0.85f, false, ic); break;
+            case 1: draw_telltale_park(r, icx, icy, icon_s, ic); break;
+            case 2: draw_telltale_blinker(r, icx, icy, icon_s * 0.85f, true, ic); break;
+            case 3: draw_telltale_lights(r, icx, icy, icon_s, ic); break;
+            case 4: draw_telltale_highbeam(r, icx, icy, icon_s, ic); break;
+            case 5: draw_telltale_beacon(r, icx, icy, icon_s, ic); break;
+            case 6: draw_telltale_hazard(r, icx, icy, icon_s, ic); break;
+            case 7: draw_telltale_retarder(r, icx, icy, icon_s, ic); break;
+            case 8: draw_telltale_difflock(r, icx, icy, icon_s, ic); break;
+            case 9: draw_telltale_warn(r, icx, icy, icon_s, ic); break;
+            default: break;
+            }
+        }
+    } else {
+        /* Page 2: Borderless drive info list */
+        float pad_y = 20.0f;
+        float rrow_h = (inner_h - pad_y * 2.0f) / 5.0f;
+        const char *labels[5] = { "TRIP", "RANGE", "AVG FUEL", "ETA", "REST" };
+        char vals[5][32];
+        if (tel->trip_km >= 0) {
+            snprintf(vals[0], sizeof(vals[0]), "%d KM", tel->trip_km);
+        } else {
+            snprintf(vals[0], sizeof(vals[0]), "-- KM");
+        }
+        if (tel->range_km >= 0) {
+            snprintf(vals[1], sizeof(vals[1]), "%d KM", tel->range_km);
+        } else {
+            snprintf(vals[1], sizeof(vals[1]), "-- KM");
+        }
+        if (tel->avg_fuel >= 0.0f) {
+            snprintf(vals[2], sizeof(vals[2]), "%.1f L", tel->avg_fuel);
+        } else {
+            snprintf(vals[2], sizeof(vals[2]), "-- L");
+        }
+        snprintf(vals[3], sizeof(vals[3]), "%s", tel->eta[0] ? tel->eta : "--:--");
+        snprintf(vals[4], sizeof(vals[4]), "%s", tel->rest_time[0] ? tel->rest_time : "--:--");
+
+        for (int i = 0; i < 5; i++) {
+            float cy = body_y + pad_y + ((float)i + 0.5f) * rrow_h;
+            draw_text_left(r, labels[i], info_x + 20.0f, cy, 1.5f, g_theme->text_muted);
+            draw_text_right(r, vals[i], info_x + info_w - 20.0f, cy, 1.75f, g_theme->text_pri);
+        }
     }
 
-    /* 1px grid lines */
-    set_color(r, COL_BORDER);
+    /* Tiny minimal page dots at bottom of right panel */
+    float dot_y = body_y + body_h - dots_h * 0.5f;
+    float mid_x = info_x + info_w * 0.5f;
+    draw_filled_circle(r, mid_x - 10.0f, dot_y, 3.5f,
+                       tel_page == 0 ? g_theme->text_pri : g_theme->border);
+    draw_filled_circle(r, mid_x + 10.0f, dot_y, 3.5f,
+                       tel_page == 1 ? g_theme->text_pri : g_theme->border);
+
+    /* Only outer structural 1px dividers (no cell borders inside telemetry panel) */
+    set_color(r, g_theme->border);
+    for (int i = 1; i < 5; i++) {
+        float x = ox + cell_w * (float)i;
+        SDL_RenderLine(r, x, 0.0f, x, TOP_BAR_H);
+    }
+    SDL_RenderLine(r, ox, TOP_BAR_H, ox + cw, TOP_BAR_H);
+    SDL_RenderLine(r, info_x, TOP_BAR_H, info_x, (float)h);
+}
+
+static void render_single_grid_page(SDL_Renderer *r,
+                                    const btn_page_cfg_t *pg,
+                                    const ui_button_t *live_grid,
+                                    float ox, float vy, float cw, float vh,
+                                    float x_offset) {
     float bw = cw / (float)GRID_COLS;
-    float bh = (float)h / (float)GRID_ROWS;
+    float bh = vh / (float)GRID_ROWS;
+
+    for (int row = 0; row < GRID_ROWS; row++) {
+        for (int col = 0; col < GRID_COLS; col++) {
+            int i = row * GRID_COLS + col;
+            const btn_cfg_t *cfg_b = &pg->btns[i];
+            bool pressed = (live_grid != NULL) && live_grid[i].pressed;
+
+            SDL_FRect rc = {
+                ox + x_offset + (float)col * bw,
+                vy + (float)row * bh,
+                bw,
+                bh
+            };
+
+            SDL_Color fill = pressed ? g_theme->btn_pressed : g_theme->surface;
+            SDL_Color text_col = pressed ? g_theme->text_inv : g_theme->text_pri;
+            set_color(r, fill);
+            SDL_RenderFillRect(r, &rc);
+
+            if (pressed) {
+                SDL_FRect ind = { rc.x, rc.y, rc.w, 5.0f };
+                set_color(r, g_theme->accent_amb);
+                SDL_RenderFillRect(r, &ind);
+            }
+
+            float cx = rc.x + rc.w * 0.5f;
+            float cy = rc.y + rc.h * 0.5f;
+            bool has_label = (cfg_b->label[0] != '\0');
+
+            if (cfg_b->icon_tex) {
+                float icon_size = has_label ? 56.0f : 72.0f;
+                if (icon_size > rc.h * 0.58f) {
+                    icon_size = rc.h * 0.58f;
+                }
+                if (cfg_b->tint_mono) {
+                    bool is_default_mono = (cfg_b->color.r == 235 &&
+                                            cfg_b->color.g == 235 &&
+                                            cfg_b->color.b == 235);
+                    SDL_Color tint = pressed
+                        ? g_theme->text_inv
+                        : (is_default_mono ? g_theme->text_pri : cfg_b->color);
+                    SDL_SetTextureColorMod(cfg_b->icon_tex, tint.r, tint.g, tint.b);
+                } else {
+                    SDL_SetTextureColorMod(cfg_b->icon_tex, 255, 255, 255);
+                }
+
+                float iy = has_label ? (cy - 14.0f - icon_size * 0.5f) : (cy - icon_size * 0.5f);
+                SDL_FRect dst = { cx - icon_size * 0.5f, iy, icon_size, icon_size };
+                if (!SDL_RenderTexture(r, cfg_b->icon_tex, NULL, &dst)) {
+                    static bool logged_tex_err = false;
+                    if (!logged_tex_err) {
+                        fprintf(stderr, "[render] SDL_RenderTexture failed: %s\n", SDL_GetError());
+                        logged_tex_err = true;
+                    }
+                }
+
+                if (has_label) {
+                    draw_text_centered(r, cfg_b->label, cx, cy + icon_size * 0.42f + 4.0f,
+                                       1.5f, text_col);
+                }
+            } else if (has_label) {
+                draw_text_centered(r, cfg_b->label, cx, cy, 1.75f, text_col);
+            }
+        }
+    }
+
+    set_color(r, g_theme->border);
     for (int c = 1; c < GRID_COLS; c++) {
-        float x = ox + (float)c * bw;
-        SDL_RenderLine(r, x, 0.0f, x, (float)h);
+        float x = ox + x_offset + (float)c * bw;
+        SDL_RenderLine(r, x, vy, x, vy + vh);
     }
     for (int row = 1; row < GRID_ROWS; row++) {
-        float y = (float)row * bh;
-        SDL_RenderLine(r, ox, y, ox + cw, y);
+        float y = vy + (float)row * bh;
+        SDL_RenderLine(r, ox + x_offset, y, ox + x_offset + cw, y);
     }
+}
+
+static void render_volume_bar(SDL_Renderer *r, float ox, float cw, int h, int rotation,
+                              const dash_config_t *cfg, int cur_page) {
+    bool on_top = vol_bar_on_top(rotation);
+    float by = on_top ? 0.0f : ((float)h - VOL_BAR_H);
+
+    SDL_FRect bar = { ox, by, cw, VOL_BAR_H };
+    set_color(r, g_theme->bg);
+    SDL_RenderFillRect(r, &bar);
+
+    bool has_prev = (cur_page > 0);
+    bool has_next = (cur_page < cfg->page_count - 1);
+
+    float cy = by + VOL_BAR_H * 0.5f;
+    float rx0 = 0.0f, rx1 = 0.0f;
+    vol_rocker_bounds(ox, cw, rotation, &rx0, &rx1);
+    float rmid = (rx0 + rx1) * 0.5f;
+
+    /* Highlighted rocker zone aligned with physical volume buttons */
+    SDL_FRect rocker = { rx0, by, rx1 - rx0, VOL_BAR_H };
+    set_color(r, g_theme->surface);
+    SDL_RenderFillRect(r, &rocker);
+
+    SDL_Color prev_col = has_prev ? g_theme->text_pri : g_theme->border;
+    SDL_Color next_col = has_next ? g_theme->text_pri : g_theme->border;
+    draw_chevron(r, (rx0 + rmid) * 0.5f, cy, 10.0f, false, prev_col);
+    draw_chevron(r, (rmid + rx1) * 0.5f, cy, 10.0f, true, next_col);
+
+    /* Vertical boundary ticks framing each volume key */
+    set_color(r, g_theme->border);
+    SDL_RenderLine(r, rx0, by, rx0, by + VOL_BAR_H);
+    SDL_RenderLine(r, rmid, by, rmid, by + VOL_BAR_H);
+    SDL_RenderLine(r, rx1, by, rx1, by + VOL_BAR_H);
+
+    /* Page name + count on the opposite side */
+    char mid_buf[64];
+    snprintf(mid_buf, sizeof(mid_buf), "%s  %d/%d",
+             cfg->pages[cur_page].name, cur_page + 1, cfg->page_count);
+    if (rotation == 270) {
+        draw_text_left(r, mid_buf, ox + 16.0f, cy, 1.0f, g_theme->text_muted);
+    } else {
+        draw_text_right(r, mid_buf, ox + cw - 16.0f, cy, 1.0f, g_theme->text_muted);
+    }
+
+    float line_y = on_top ? (by + VOL_BAR_H) : by;
+    set_color(r, g_theme->border);
+    SDL_RenderLine(r, ox, line_y, ox + cw, line_y);
+}
+
+static void render_buttons_page(SDL_Renderer *r, float ox, float cw, int h, int rotation,
+                                const dash_config_t *cfg,
+                                const pager_state_t *pager,
+                                const ui_button_t *grid) {
+    float vy = grid_viewport_y(rotation);
+    float vh = grid_viewport_h(h);
+
+    SDL_Rect clip = { (int)ox, (int)vy, (int)cw, (int)vh };
+    SDL_SetRenderClipRect(r, &clip);
+
+    if (pager->animating) {
+        float t = (float)(SDL_GetTicks() - pager->anim_start_ms) / SLIDE_ANIM_MS;
+        if (t > 1.0f) {
+            t = 1.0f;
+        }
+        float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        float cur_x = pager->anim_start_offset * (1.0f - ease);
+        float from_x = pager->anim_from_offset * ease;
+
+        render_single_grid_page(r, &cfg->pages[pager->anim_from_page], NULL,
+                                ox, vy, cw, vh, from_x);
+        render_single_grid_page(r, &cfg->pages[pager->current_page], grid,
+                                ox, vy, cw, vh, cur_x);
+
+        float seam = (cur_x > 0.0f) ? (ox + cur_x) : (ox + cur_x + cw);
+        set_color(r, g_theme->border);
+        SDL_RenderLine(r, seam, vy, seam, vy + vh);
+    } else if (pager->swipe_dragging && fabsf(pager->drag_dx) > 0.5f) {
+        float dx = pager->drag_dx;
+        render_single_grid_page(r, &cfg->pages[pager->current_page], NULL,
+                                ox, vy, cw, vh, dx);
+        if (dx < 0.0f && pager->current_page < cfg->page_count - 1) {
+            render_single_grid_page(r, &cfg->pages[pager->current_page + 1], NULL,
+                                    ox, vy, cw, vh, dx + cw);
+            set_color(r, g_theme->border);
+            SDL_RenderLine(r, ox + dx + cw, vy, ox + dx + cw, vy + vh);
+        } else if (dx > 0.0f && pager->current_page > 0) {
+            render_single_grid_page(r, &cfg->pages[pager->current_page - 1], NULL,
+                                    ox, vy, cw, vh, dx - cw);
+            set_color(r, g_theme->border);
+            SDL_RenderLine(r, ox + dx, vy, ox + dx, vy + vh);
+        }
+    } else {
+        render_single_grid_page(r, &cfg->pages[pager->current_page], grid,
+                                ox, vy, cw, vh, 0.0f);
+    }
+
+    SDL_SetRenderClipRect(r, NULL);
+    render_volume_bar(r, ox, cw, h, rotation, cfg, pager->current_page);
 }
 
 static void render_settings_page(SDL_Renderer *r, float ox, float cw, int h,
+                                 int rotation,
                                  const ui_button_t *settings,
                                  const hid_gamepad_t *gp,
-                                 int rotation) {
-    float body_h = (float)h - 72.0f;
-    SDL_FRect panel = { ox, 0.0f, cw, body_h };
-    set_color(r, COL_SURFACE);
-    SDL_RenderFillRect(r, &panel);
+                                 bool light_mode,
+                                 bool bt_enabled,
+                                 float scroll_y) {
+    /*
+     * Avoid SDL_SetRenderClipRect across SDL_SetRenderScale(2.0f) calls:
+     * SDL3 scales the active clip rect when render scale changes, clipping
+     * the top half of row 0. The opaque header drawn last masks scrolled rows.
+     */
+    float view_h = (float)h - SET_HEADER_H;
 
-    draw_text_left(r, "SETTINGS", ox + 20.0f, 32.0f, 2.5f, COL_TEXT_PRI);
+    SDL_FRect list_bg = { ox, SET_HEADER_H, cw, view_h };
+    set_color(r, g_theme->surface);
+    SDL_RenderFillRect(r, &list_bg);
 
-    set_color(r, COL_BORDER);
-    SDL_RenderLine(r, ox, 64.0f, ox + cw, 64.0f);
-
-    float row_y = 64.0f;
-    float row_h = 54.0f;
-
-    /* USB HID row */
-    draw_text_left(r, "USB HID", ox + 20.0f, row_y + row_h * 0.5f, 1.5f, COL_TEXT_MUTED);
+    /* Row 0: USB HID (info) */
+    float r0_y = SET_HEADER_H - scroll_y;
+    float r0_cy = r0_y + SET_ROW_H * 0.5f;
+    draw_text_left(r, "USB HID", ox + 20.0f, r0_cy, 2.0f, g_theme->text_muted);
     draw_text_right(r, gp->dry_run ? "DRY-RUN" : "CONNECTED",
-                    ox + cw - 20.0f, row_y + row_h * 0.5f, 1.5f,
-                    gp->dry_run ? COL_ACCENT_AMB : COL_ACCENT_GRN);
-    row_y += row_h;
-    set_color(r, COL_BORDER);
-    SDL_RenderLine(r, ox, row_y, ox + cw, row_y);
+                    ox + cw - 20.0f, r0_cy, 2.0f,
+                    gp->dry_run ? g_theme->accent_amb : g_theme->accent_grn);
 
-    /* Orientation row */
-    char rot_buf[32];
-    snprintf(rot_buf, sizeof(rot_buf), "%d DEG", rotation);
-    draw_text_left(r, "ORIENTATION", ox + 20.0f, row_y + row_h * 0.5f, 1.5f, COL_TEXT_MUTED);
-    draw_text_right(r, rot_buf, ox + cw - 20.0f, row_y + row_h * 0.5f, 1.5f, COL_TEXT_PRI);
-    row_y += row_h;
-    set_color(r, COL_BORDER);
-    SDL_RenderLine(r, ox, row_y, ox + cw, row_y);
+    /* Row 1: BLUETOOTH toggle */
+    const ui_button_t *bbtn = &settings[0];
+    SDL_Color b_fill = bbtn->pressed ? g_theme->btn_pressed : g_theme->surface;
+    SDL_Color b_lbl = bbtn->pressed ? g_theme->text_inv : g_theme->text_muted;
+    SDL_Color b_val = bbtn->pressed ? g_theme->text_inv : (bt_enabled ? g_theme->accent_grn : g_theme->text_pri);
+    set_color(r, b_fill);
+    SDL_RenderFillRect(r, &bbtn->rect);
+    draw_text_left(r, "BLUETOOTH", ox + 20.0f, bbtn->rect.y + bbtn->rect.h * 0.5f, 2.0f, b_lbl);
+    draw_text_right(r, bt_enabled ? "ON" : "OFF",
+                    ox + cw - 20.0f, bbtn->rect.y + bbtn->rect.h * 0.5f, 2.0f, b_val);
 
-    /* HID button mask row */
-    char mask_buf[32];
-    snprintf(mask_buf, sizeof(mask_buf), "0x%04X", gp->buttons);
-    draw_text_left(r, "HID MASK", ox + 20.0f, row_y + row_h * 0.5f, 1.5f, COL_TEXT_MUTED);
-    draw_text_right(r, mask_buf, ox + cw - 20.0f, row_y + row_h * 0.5f, 1.5f, COL_TEXT_PRI);
-    row_y += row_h;
-    set_color(r, COL_BORDER);
-    SDL_RenderLine(r, ox, row_y, ox + cw, row_y);
+    /* Row 2: THEME toggle */
+    const ui_button_t *tbtn = &settings[1];
+    SDL_Color t_fill = tbtn->pressed ? g_theme->btn_pressed : g_theme->surface;
+    SDL_Color t_lbl = tbtn->pressed ? g_theme->text_inv : g_theme->text_muted;
+    SDL_Color t_val = tbtn->pressed ? g_theme->text_inv : g_theme->text_pri;
+    set_color(r, t_fill);
+    SDL_RenderFillRect(r, &tbtn->rect);
+    draw_text_left(r, "THEME", ox + 20.0f, tbtn->rect.y + tbtn->rect.h * 0.5f, 2.0f, t_lbl);
+    draw_text_right(r, light_mode ? "LIGHT" : "DARK",
+                    ox + cw - 20.0f, tbtn->rect.y + tbtn->rect.h * 0.5f, 2.0f, t_val);
 
-    /* Bottom action buttons flush against each other */
-    SDL_Color rot_fill = settings[0].pressed ? COL_BTN_PRESSED : COL_BG;
-    SDL_Color rot_text = settings[0].pressed ? COL_TEXT_INV : COL_TEXT_PRI;
-    set_color(r, rot_fill);
-    SDL_RenderFillRect(r, &settings[0].rect);
-    draw_text_centered(r, settings[0].label,
-                       settings[0].rect.x + settings[0].rect.w * 0.5f,
-                       settings[0].rect.y + settings[0].rect.h * 0.5f,
-                       2.0f, rot_text);
+    /* Row 3: EXIT */
+    const ui_button_t *ebtn = &settings[2];
+    SDL_Color e_fill = ebtn->pressed ? g_theme->btn_pressed : g_theme->surface;
+    SDL_Color e_txt = ebtn->pressed ? g_theme->text_inv : g_theme->text_pri;
+    set_color(r, e_fill);
+    SDL_RenderFillRect(r, &ebtn->rect);
+    draw_text_left(r, ebtn->label, ox + 20.0f, ebtn->rect.y + ebtn->rect.h * 0.5f, 2.0f, e_txt);
 
-    SDL_Color exit_fill = settings[1].pressed ? COL_ACCENT_RED : COL_BG;
-    set_color(r, exit_fill);
-    SDL_RenderFillRect(r, &settings[1].rect);
-    draw_text_centered(r, settings[1].label,
-                       settings[1].rect.x + settings[1].rect.w * 0.5f,
-                       settings[1].rect.y + settings[1].rect.h * 0.5f,
-                       2.0f, COL_TEXT_PRI);
+    /* Row 4: POWER OFF */
+    const ui_button_t *pbtn = &settings[3];
+    SDL_Color p_fill = pbtn->pressed ? g_theme->accent_red : g_theme->surface;
+    SDL_Color p_txt = pbtn->pressed ? (SDL_Color){ 255, 255, 255, 255 } : g_theme->accent_red;
+    set_color(r, p_fill);
+    SDL_RenderFillRect(r, &pbtn->rect);
+    draw_text_left(r, pbtn->label, ox + 20.0f, pbtn->rect.y + pbtn->rect.h * 0.5f, 2.0f, p_txt);
 
-    /* 1px lines around bottom buttons */
-    set_color(r, COL_BORDER);
-    SDL_RenderLine(r, ox, body_h, ox + cw, body_h);
-    SDL_RenderLine(r, settings[1].rect.x, body_h, settings[1].rect.x, (float)h);
+    /* 1px horizontal dividers */
+    set_color(r, g_theme->border);
+    for (int i = 0; i < SETTINGS_BTN_COUNT; i++) {
+        SDL_RenderLine(r, ox, settings[i].rect.y, ox + cw, settings[i].rect.y);
+    }
+
+    /* Subtle 3px scrollbar thumb on edge opposite the sidebar */
+    float max_s = settings_max_scroll(h);
+    if (max_s > 0.0f) {
+        float total_h = (float)SET_TOTAL_ROWS * SET_ROW_H;
+        float thumb_h = view_h * (view_h / total_h);
+        if (thumb_h < 24.0f) {
+            thumb_h = 24.0f;
+        }
+        float thumb_y = SET_HEADER_H + (scroll_y / max_s) * (view_h - thumb_h);
+        float sb_x = sidebar_on_left(rotation) ? (ox + cw - 4.0f) : (ox + 1.0f);
+        SDL_FRect thumb = { sb_x, thumb_y, 3.0f, thumb_h };
+        set_color(r, g_theme->text_muted);
+        SDL_RenderFillRect(r, &thumb);
+    }
+
+    /* Fixed header on top (cleanly masks rows scrolled above SET_HEADER_H) */
+    SDL_FRect hdr = { ox, 0.0f, cw, SET_HEADER_H };
+    set_color(r, g_theme->bg);
+    SDL_RenderFillRect(r, &hdr);
+    draw_text_left(r, "SETTINGS", ox + 20.0f, SET_HEADER_H * 0.5f, 2.25f, g_theme->text_pri);
+    set_color(r, g_theme->border);
+    SDL_RenderLine(r, ox, SET_HEADER_H, ox + cw, SET_HEADER_H);
+}
+
+static void render_shutdown_modal(SDL_Renderer *r, int w, int h,
+                                  const ui_button_t *modal) {
+    /* Subtle dimmed backdrop */
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 170);
+    SDL_FRect full = { 0.0f, 0.0f, (float)w, (float)h };
+    SDL_RenderFillRect(r, &full);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+
+    float mw = modal[0].rect.w + modal[1].rect.w;
+    float mh = 220.0f;
+    float mx = modal[0].rect.x;
+    float my = modal[0].rect.y + modal[0].rect.h - mh;
+
+    SDL_FRect box = { mx, my, mw, mh };
+    set_color(r, g_theme->surface);
+    SDL_RenderFillRect(r, &box);
+
+    float msg_h = mh - modal[0].rect.h;
+    draw_text_centered(r, "SHUT DOWN DEVICE?",
+                       mx + mw * 0.5f, my + msg_h * 0.5f,
+                       2.25f, g_theme->text_pri);
+
+    /* CANCEL */
+    SDL_Color c_fill = modal[0].pressed ? g_theme->btn_pressed : g_theme->bg;
+    SDL_Color c_txt = modal[0].pressed ? g_theme->text_inv : g_theme->text_pri;
+    set_color(r, c_fill);
+    SDL_RenderFillRect(r, &modal[0].rect);
+    draw_text_centered(r, modal[0].label,
+                       modal[0].rect.x + modal[0].rect.w * 0.5f,
+                       modal[0].rect.y + modal[0].rect.h * 0.5f,
+                       2.0f, c_txt);
+
+    /* SHUT DOWN */
+    SDL_Color s_fill = modal[1].pressed ? g_theme->accent_red : g_theme->bg;
+    SDL_Color s_txt = modal[1].pressed
+        ? (SDL_Color){ 255, 255, 255, 255 }
+        : g_theme->accent_red;
+    set_color(r, s_fill);
+    SDL_RenderFillRect(r, &modal[1].rect);
+    draw_text_centered(r, modal[1].label,
+                       modal[1].rect.x + modal[1].rect.w * 0.5f,
+                       modal[1].rect.y + modal[1].rect.h * 0.5f,
+                       2.0f, s_txt);
+
+    set_color(r, g_theme->border);
+    SDL_RenderRect(r, &box);
+    SDL_RenderLine(r, mx, modal[0].rect.y, mx + mw, modal[0].rect.y);
+    SDL_RenderLine(r, modal[1].rect.x, modal[1].rect.y, modal[1].rect.x, my + mh);
 }
 
 static void render_frame(SDL_Renderer *r, int w, int h,
                          dash_page_t page,
                          const telemetry_t *tel,
+                         int tel_page,
+                         const dash_config_t *cfg,
+                         const pager_state_t *pager,
                          const ui_button_t *grid,
                          const ui_button_t *settings,
+                         const ui_button_t *modal,
+                         bool confirm_shutdown,
+                         bool light_mode,
+                         bool bt_enabled,
+                         float settings_scroll_y,
                          const hid_gamepad_t *gp,
                          int rotation) {
-    set_color(r, COL_BG);
+    g_theme = light_mode ? &THEME_LIGHT : &THEME_DARK;
+    set_color(r, g_theme->bg);
     SDL_RenderClear(r);
 
     float ox = content_x(rotation);
     float cw = content_width(w);
     switch (page) {
     case PAGE_DASHBOARD:
-        render_dashboard_page(r, ox, cw, h, tel);
+        render_dashboard_page(r, ox, cw, h, tel, tel_page);
         break;
     case PAGE_BUTTONS:
-        render_buttons_page(r, ox, cw, h, grid);
+        render_buttons_page(r, ox, cw, h, rotation, cfg, pager, grid);
         break;
     case PAGE_SETTINGS:
-        render_settings_page(r, ox, cw, h, settings, gp, rotation);
+        render_settings_page(r, ox, cw, h, rotation, settings, gp,
+                             light_mode, bt_enabled, settings_scroll_y);
         break;
     }
 
     render_sidebar(r, w, h, rotation, page);
+
+    if (confirm_shutdown) {
+        render_shutdown_modal(r, w, h, modal);
+    }
 }
 
 static bool parse_rotation_arg(const char *arg, int *out_rot) {
@@ -699,6 +1547,7 @@ static bool parse_rotation_arg(const char *arg, int *out_rot) {
 static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n"
            "  --hid <path>              HID gadget device (default: /dev/hidg0)\n"
+           "  --config <dir>            Button config directory (default: config)\n"
            "  --fbdev <path>            Direct Linux framebuffer mode (e.g. /dev/fb0)\n"
            "  --touch <path|auto>       Evdev touchscreen for --fbdev (default: auto)\n"
            "  --rotate <0|90|180|270>   Screen rotation degrees (default: auto)\n"
@@ -708,9 +1557,20 @@ static void print_usage(const char *prog) {
 }
 
 static int run_fbdev_mode(const char *fb_path, const char *touch_path,
-                          const char *hid_path, int rotation_arg) {
+                          const char *hid_path, const char *config_dir,
+                          int rotation_arg) {
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+    signal(SIGUSR1, handle_reload);
+
+    /* Ensure on-screen keyboard (buffyboard) does not fight fbdev or touch input */
+    bool buffy_was_running = (system("pidof buffyboard >/dev/null 2>&1") == 0);
+    if (buffy_was_running) {
+        printf("[fbdev] stopping buffyboard\n");
+        fflush(stdout);
+        (void)system("sudo -n rc-service buffyboard stop >/dev/null 2>&1 || true");
+        (void)system("sudo -n pkill -9 -x buffyboard >/dev/null 2>&1 || true");
+    }
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -759,21 +1619,59 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     printf("[SDL3] renderer: %s (fbdev direct, rot=%d, logical=%dx%d)\n",
            SDL_GetRendererName(renderer), rotation, logical_w, logical_h);
 
+    dash_config_t cfg;
+    dash_config_load(&cfg, renderer, config_dir);
+
+    pager_state_t pager;
+    memset(&pager, 0, sizeof(pager));
+    pager.swipe_finger_id = -1;
+
+    float settings_scroll_y = 0.0f;
+    bool set_drag_tracking = false;
+    bool set_dragging = false;
+    float set_drag_start_y = 0.0f;
+    float set_drag_start_scroll = 0.0f;
+    bool bt_enabled = (system("rc-service bluetooth status >/dev/null 2>&1") == 0);
+
     ui_button_t grid[GRID_BTN_COUNT];
     ui_button_t settings[SETTINGS_BTN_COUNT];
-    init_grid_buttons(grid);
+    ui_button_t modal[MODAL_BTN_COUNT];
+    memset(grid, 0, sizeof(grid));
+    sync_grid_from_config(grid, &cfg, pager.current_page);
     init_settings_buttons(settings);
+    init_modal_buttons(modal);
     layout_grid_buttons(grid, logical_w, logical_h, rotation);
-    layout_settings_buttons(settings, logical_w, logical_h, rotation);
+    layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+    layout_modal_buttons(modal, logical_w, logical_h);
 
-    telemetry_t tel = { .speed_kmh = 0, .rpm = 0, .rpm_max = 2500, .game_time = "--:--" };
+    telemetry_t tel = {
+        .connected     = false,
+        .speed_kmh     = 0,
+        .rpm           = 0,
+        .rpm_max       = 2500,
+        .gear          = 0,
+        .game_time     = "--:--",
+        .fuel_pct      = -1,
+        .trip_km       = -1,
+        .range_km      = -1,
+        .avg_fuel      = -1.0f,
+        .eta           = "--:--",
+        .rest_time     = "--:--",
+    };
+    int tel_page = 0;
+    bool tel_drag_tracking = false;
+    bool tel_drag_swiped = false;
+    float tel_drag_start_x = 0.0f;
     dash_page_t page = PAGE_DASHBOARD;
 
     pointer_state_t pointers[MAX_POINTERS];
     memset(pointers, 0, sizeof(pointers));
 
-    bool quit = false;
-    bool do_rotate = false;
+    ui_actions_t act;
+    memset(&act, 0, sizeof(act));
+    bool light_mode = false;
+    bool confirm_shutdown = false;
+    bool do_poweroff = false;
     int pending_rot = -1;
     Uint64 last_accel_ms = 0;
 
@@ -784,92 +1682,307 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
         hid_cursor = true;
     }
 
-    while (!quit && !g_stop) {
-        /* Poll accelerometer every 250ms in auto-rotate mode (landscape only: 270 <-> 90) */
-        if (rotation_arg < 0) {
+    while (!act.quit && !g_stop) {
+        if (g_reload) {
+            g_reload = 0;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, modal, &gp);
+            dash_config_free(&cfg);
+            dash_config_load(&cfg, renderer, config_dir);
+            if (pager.current_page >= cfg.page_count) {
+                pager.current_page = cfg.page_count - 1;
+            }
+            pager.animating = false;
+            pager.swipe_dragging = false;
+            pager.drag_dx = 0.0f;
+            sync_grid_from_config(grid, &cfg, pager.current_page);
+            printf("[config] hot-reloaded (%d page(s))\n", cfg.page_count);
+            fflush(stdout);
+        }
+
+        if (pager.animating && (float)(SDL_GetTicks() - pager.anim_start_ms) >= SLIDE_ANIM_MS) {
+            pager.animating = false;
+        }
+
+        if (rotation_arg < 0 && !confirm_shutdown) {
             Uint64 now_ms = SDL_GetTicks();
             if (now_ms - last_accel_ms >= 250) {
                 last_accel_ms = now_ms;
                 int accel_rot = rotation;
                 if (fbdev_poll_accel_rotation(rotation, &accel_rot)) {
                     pending_rot = accel_rot;
-                    do_rotate = true;
+                    act.do_rotate = true;
                 }
             }
         }
 
-        int next_page = (int)page;
-        if (fbdev_poll_menu_keys(&fb, &next_page) && next_page != (int)page) {
-            clear_pointers(pointers);
-            release_all_buttons(grid, settings, &gp);
-            page = (dash_page_t)next_page;
+        int next_page = -1;
+        int vol_ev = 0;
+        if (fbdev_poll_menu_keys(&fb, &next_page, &vol_ev)) {
+            if (!confirm_shutdown) {
+                if (next_page >= 0 && next_page != (int)page) {
+                    clear_pointers(pointers);
+                    release_all_buttons(grid, settings, modal, &gp);
+                    pager.swipe_tracking = false;
+                    pager.swipe_dragging = false;
+                    pager.drag_dx = 0.0f;
+                    page = (dash_page_t)next_page;
+                }
+                if (vol_ev != 0 && page == PAGE_BUTTONS) {
+                    int dir = (rotation == 270) ? vol_ev : -vol_ev;
+                    pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                               dir, content_width(logical_w));
+                }
+            }
         }
 
         if (fbdev_poll_touch(&fb)) {
-            static bool prev_s0 = false;
-            if (fb.slots[0].active && !prev_s0) {
-                float dlx, dly;
-                map_to_logical(fb.slots[0].sx, fb.slots[0].sy,
-                               win_w, win_h, rotation, &dlx, &dly);
-                printf("[touch] raw=(%d,%d) fb=(%.0f,%.0f) rot=%d -> ui=(%.0f,%.0f) page=%d\n",
-                       fb.slots[0].raw_x, fb.slots[0].raw_y,
-                       fb.slots[0].sx, fb.slots[0].sy,
-                       rotation, dlx, dly, (int)page);
-                fflush(stdout);
-            }
-            prev_s0 = fb.slots[0].active;
-
-            bool switched_page = false;
-            for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
-                if (fb.slots[s].active) {
-                    float lx, ly;
-                    map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
-                                   win_w, win_h, rotation, &lx, &ly);
-                    int sb = sidebar_hit_test(logical_w, logical_h, rotation, lx, ly);
-                    if (sb >= 0 && sb != (int)page) {
-                        clear_pointers(pointers);
-                        release_all_buttons(grid, settings, &gp);
-                        page = (dash_page_t)sb;
-                        switched_page = true;
-                        break;
+            if (confirm_shutdown) {
+                clear_pointers(pointers);
+                for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
+                    if (fb.slots[s].active) {
+                        float lx, ly;
+                        map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
+                                       win_w, win_h, rotation, &lx, &ly);
+                        pointers[s].active = true;
+                        pointers[s].is_mouse = false;
+                        pointers[s].finger_id = (SDL_FingerID)s;
+                        pointers[s].button_idx = hit_test(modal, MODAL_BTN_COUNT, lx, ly);
                     }
                 }
-            }
+                update_page_buttons(modal, MODAL_BTN_COUNT, pointers, &gp, &act);
+            } else {
+                float cw = content_width(logical_w);
+                bool switched_page = false;
 
-            if (!switched_page) {
-                ui_button_t *active_btns = NULL;
-                int active_count = 0;
-                if (page == PAGE_BUTTONS) {
-                    active_btns = grid;
-                    active_count = GRID_BTN_COUNT;
-                } else if (page == PAGE_SETTINGS) {
-                    active_btns = settings;
-                    active_count = SETTINGS_BTN_COUNT;
-                }
-
-                if (active_btns) {
-                    clear_pointers(pointers);
-                    for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
-                        if (fb.slots[s].active) {
-                            float lx, ly;
-                            map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
-                                           win_w, win_h, rotation, &lx, &ly);
-                            pointers[s].active = true;
-                            pointers[s].is_mouse = false;
-                            pointers[s].finger_id = (SDL_FingerID)s;
-                            pointers[s].button_idx = hit_test(active_btns, active_count, lx, ly);
+                for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
+                    if (fb.slots[s].active) {
+                        float lx, ly;
+                        map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
+                                       win_w, win_h, rotation, &lx, &ly);
+                        int sb = sidebar_hit_test(logical_w, logical_h, rotation, lx, ly);
+                        if (sb >= 0 && sb != (int)page) {
+                            clear_pointers(pointers);
+                            release_all_buttons(grid, settings, modal, &gp);
+                            pager.swipe_tracking = false;
+                            pager.swipe_dragging = false;
+                            pager.drag_dx = 0.0f;
+                            page = (dash_page_t)sb;
+                            switched_page = true;
+                            break;
                         }
                     }
-                    update_page_buttons(active_btns, active_count, pointers,
-                                        &gp, &quit, &do_rotate);
+                }
+
+                if (!switched_page && page == PAGE_DASHBOARD) {
+                    float ox = content_x(rotation);
+                    float cw = content_width(logical_w);
+                    float info_x = ox + cw * 0.58f;
+                    bool s0_active = fb.slots[0].active;
+                    static bool prev_tel_s0 = false;
+                    float s0_lx = 0.0f, s0_ly = 0.0f;
+                    if (s0_active) {
+                        map_to_logical(fb.slots[0].sx, fb.slots[0].sy,
+                                       win_w, win_h, rotation, &s0_lx, &s0_ly);
+                    }
+
+                    if (s0_active && !prev_tel_s0 && s0_lx >= info_x && s0_ly >= TOP_BAR_H) {
+                        tel_drag_tracking = true;
+                        tel_drag_swiped = false;
+                        tel_drag_start_x = s0_lx;
+                    } else if (s0_active && tel_drag_tracking && !tel_drag_swiped) {
+                        float dx = s0_lx - tel_drag_start_x;
+                        if (dx < -32.0f && tel_page == 0) {
+                            tel_page = 1;
+                            tel_drag_swiped = true;
+                        } else if (dx > 32.0f && tel_page == 1) {
+                            tel_page = 0;
+                            tel_drag_swiped = true;
+                        }
+                    } else if (!s0_active && prev_tel_s0 && tel_drag_tracking) {
+                        if (!tel_drag_swiped) {
+                            /* Quick tap on right panel toggles page 0 <-> 1 */
+                            tel_page = (tel_page == 0) ? 1 : 0;
+                        }
+                        tel_drag_tracking = false;
+                        tel_drag_swiped = false;
+                    }
+                    prev_tel_s0 = s0_active;
+                } else if (!switched_page && page == PAGE_BUTTONS) {
+                    bool s0_active = fb.slots[0].active;
+                    static bool prev_s0_active = false;
+                    float s0_lx = 0.0f, s0_ly = 0.0f;
+                    if (s0_active) {
+                        map_to_logical(fb.slots[0].sx, fb.slots[0].sy,
+                                       win_w, win_h, rotation, &s0_lx, &s0_ly);
+                    }
+
+                    bool vol_tapped = false;
+                    if (s0_active && !prev_s0_active) {
+                        int vdir = vol_bar_hit_test(logical_w, logical_h, rotation, s0_lx, s0_ly);
+                        if (vdir != 0) {
+                            pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp, vdir, cw);
+                            vol_tapped = true;
+                        } else {
+                            pager.swipe_tracking = true;
+                            pager.swipe_dragging = false;
+                            pager.swipe_start_x = s0_lx;
+                            pager.swipe_start_y = s0_ly;
+                            pager.drag_dx = 0.0f;
+                        }
+                    } else if (s0_active && pager.swipe_tracking) {
+                        float dx = s0_lx - pager.swipe_start_x;
+                        float dy = s0_ly - pager.swipe_start_y;
+                        if (!pager.swipe_dragging && fabsf(dx) > SWIPE_THRESHOLD_PX && fabsf(dx) > fabsf(dy)) {
+                            pager.swipe_dragging = true;
+                            clear_pointers(pointers);
+                            release_all_buttons(grid, settings, modal, &gp);
+                        }
+                        if (pager.swipe_dragging) {
+                            if ((dx > 0.0f && pager.current_page == 0) ||
+                                (dx < 0.0f && pager.current_page == cfg.page_count - 1)) {
+                                pager.drag_dx = dx * 0.25f;
+                            } else {
+                                pager.drag_dx = dx;
+                            }
+                        }
+                    } else if (!s0_active && prev_s0_active && pager.swipe_tracking) {
+                        if (pager.swipe_dragging) {
+                            float dx = pager.drag_dx;
+                            pager.swipe_dragging = false;
+                            pager.drag_dx = 0.0f;
+                            if (dx < -cw * 0.22f && pager.current_page < cfg.page_count - 1) {
+                                clear_pointers(pointers);
+                                release_all_buttons(grid, settings, modal, &gp);
+                                pager.anim_from_page = pager.current_page;
+                                pager.current_page++;
+                                pager.anim_start_offset = dx + cw;
+                                pager.anim_from_offset = dx;
+                                pager.anim_start_ms = SDL_GetTicks();
+                                pager.animating = true;
+                                sync_grid_from_config(grid, &cfg, pager.current_page);
+                            } else if (dx > cw * 0.22f && pager.current_page > 0) {
+                                clear_pointers(pointers);
+                                release_all_buttons(grid, settings, modal, &gp);
+                                pager.anim_from_page = pager.current_page;
+                                pager.current_page--;
+                                pager.anim_start_offset = dx - cw;
+                                pager.anim_from_offset = dx;
+                                pager.anim_start_ms = SDL_GetTicks();
+                                pager.animating = true;
+                                sync_grid_from_config(grid, &cfg, pager.current_page);
+                            }
+                        }
+                        pager.swipe_tracking = false;
+                    }
+                    prev_s0_active = s0_active;
+
+                    if (!vol_tapped && !pager.swipe_dragging) {
+                        clear_pointers(pointers);
+                        for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
+                            if (fb.slots[s].active) {
+                                float lx, ly;
+                                map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
+                                               win_w, win_h, rotation, &lx, &ly);
+                                pointers[s].active = true;
+                                pointers[s].is_mouse = false;
+                                pointers[s].finger_id = (SDL_FingerID)s;
+                                pointers[s].button_idx = hit_test(grid, GRID_BTN_COUNT, lx, ly);
+                            }
+                        }
+                        update_page_buttons(grid, GRID_BTN_COUNT, pointers, &gp, &act);
+                    }
+                } else if (!switched_page && page == PAGE_SETTINGS) {
+                    bool s0_active = fb.slots[0].active;
+                    static bool prev_set_s0 = false;
+                    float s0_ly = 0.0f;
+                    if (s0_active) {
+                        float dummy_lx = 0.0f;
+                        map_to_logical(fb.slots[0].sx, fb.slots[0].sy,
+                                       win_w, win_h, rotation, &dummy_lx, &s0_ly);
+                    }
+
+                    if (s0_active && !prev_set_s0 && s0_ly >= SET_HEADER_H) {
+                        set_drag_tracking = true;
+                        set_dragging = false;
+                        set_drag_start_y = s0_ly;
+                        set_drag_start_scroll = settings_scroll_y;
+                    } else if (s0_active && set_drag_tracking) {
+                        float dy = s0_ly - set_drag_start_y;
+                        if (!set_dragging && fabsf(dy) > SET_DRAG_THRESH_PX) {
+                            set_dragging = true;
+                            clear_pointers(pointers);
+                            release_all_buttons(grid, settings, modal, &gp);
+                        }
+                        if (set_dragging) {
+                            settings_scroll_y = clamp_settings_scroll(set_drag_start_scroll - dy, logical_h);
+                            layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+                        }
+                    } else if (!s0_active && prev_set_s0) {
+                        set_drag_tracking = false;
+                        set_dragging = false;
+                    }
+                    prev_set_s0 = s0_active;
+
+                    if (!set_dragging) {
+                        clear_pointers(pointers);
+                        for (int s = 0; s < FBDEV_MAX_SLOTS && s < MAX_POINTERS; s++) {
+                            if (fb.slots[s].active) {
+                                float lx, ly;
+                                map_to_logical(fb.slots[s].sx, fb.slots[s].sy,
+                                               win_w, win_h, rotation, &lx, &ly);
+                                if (ly >= SET_HEADER_H) {
+                                    pointers[s].active = true;
+                                    pointers[s].is_mouse = false;
+                                    pointers[s].finger_id = (SDL_FingerID)s;
+                                    pointers[s].button_idx = hit_test(settings, SETTINGS_BTN_COUNT, lx, ly);
+                                }
+                            }
+                        }
+                        update_page_buttons(settings, SETTINGS_BTN_COUNT, pointers, &gp, &act);
+                    }
                 }
             }
         }
 
-        if (do_rotate) {
-            do_rotate = false;
+        if (act.toggle_bluetooth) {
+            act.toggle_bluetooth = false;
+            bt_enabled = !bt_enabled;
+            if (bt_enabled) {
+                printf("[bt] enabling bluetooth\n");
+                (void)system("(sudo -n rfkill unblock bluetooth; sudo -n rc-service bluetooth start) >/dev/null 2>&1 &");
+            } else {
+                printf("[bt] disabling bluetooth\n");
+                (void)system("(sudo -n rc-service bluetooth stop; sudo -n rfkill block bluetooth) >/dev/null 2>&1 &");
+            }
+            fflush(stdout);
+        }
+        if (act.toggle_theme) {
+            act.toggle_theme = false;
+            light_mode = !light_mode;
+        }
+        if (act.open_poweroff_modal) {
+            act.open_poweroff_modal = false;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, &gp);
+            release_all_buttons(grid, settings, modal, &gp);
+            confirm_shutdown = true;
+        }
+        if (act.cancel_modal) {
+            act.cancel_modal = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, modal, &gp);
+            confirm_shutdown = false;
+        }
+        if (act.confirm_poweroff) {
+            act.confirm_poweroff = false;
+            do_poweroff = true;
+            act.quit = true;
+        }
+
+        if (act.do_rotate) {
+            act.do_rotate = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, modal, &gp);
             if (pending_rot == 90 || pending_rot == 270) {
                 rotation = pending_rot;
             } else {
@@ -878,6 +1991,7 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
             pending_rot = -1;
             compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
 
+            dash_config_free(&cfg);
             SDL_DestroyRenderer(renderer);
             SDL_DestroySurface(surface);
             surface = SDL_CreateSurface(logical_w, logical_h, fb.sdl_format);
@@ -887,11 +2001,17 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
                         SDL_GetError());
                 break;
             }
+            dash_config_reload_textures(&cfg, renderer);
+            settings_scroll_y = clamp_settings_scroll(settings_scroll_y, logical_h);
             layout_grid_buttons(grid, logical_w, logical_h, rotation);
-            layout_settings_buttons(settings, logical_w, logical_h, rotation);
+            layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+            layout_modal_buttons(modal, logical_w, logical_h);
         }
 
-        render_frame(renderer, logical_w, logical_h, page, &tel, grid, settings, &gp, rotation);
+        render_frame(renderer, logical_w, logical_h, page, &tel, tel_page,
+                     &cfg, &pager, grid, settings, modal,
+                     confirm_shutdown, light_mode, bt_enabled,
+                     settings_scroll_y, &gp, rotation);
         SDL_RenderPresent(renderer);
         fbdev_present(&fb, surface, rotation);
         SDL_Delay(16);
@@ -901,6 +2021,7 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
         printf("\033[?25h");
         fflush(stdout);
     }
+    dash_config_free(&cfg);
     if (renderer) {
         SDL_DestroyRenderer(renderer);
     }
@@ -910,11 +2031,21 @@ static int run_fbdev_mode(const char *fb_path, const char *touch_path,
     hid_gamepad_close(&gp);
     fbdev_close(&fb);
     SDL_Quit();
+    if (do_poweroff) {
+        printf("[power] shutting down device...\n");
+        fflush(stdout);
+        (void)system("sudo -n poweroff");
+        return 0;
+    }
+    if (buffy_was_running) {
+        (void)system("sudo -n rc-service buffyboard start >/dev/null 2>&1 || true");
+    }
     return 0;
 }
 
 int main(int argc, char **argv) {
     const char *hid_path = "/dev/hidg0";
+    const char *config_dir = "config";
     const char *fb_path = NULL;
     const char *touch_path = "auto";
     int rotation_arg = -1; /* auto */
@@ -922,6 +2053,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--hid") == 0 && i + 1 < argc) {
             hid_path = argv[++i];
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            config_dir = argv[++i];
         } else if (strcmp(argv[i], "--fbdev") == 0) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 fb_path = argv[++i];
@@ -945,7 +2078,7 @@ int main(int argc, char **argv) {
     }
 
     if (fb_path) {
-        return run_fbdev_mode(fb_path, touch_path, hid_path, rotation_arg);
+        return run_fbdev_mode(fb_path, touch_path, hid_path, config_dir, rotation_arg);
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -982,12 +2115,39 @@ int main(int argc, char **argv) {
     hid_gamepad_t gp;
     hid_gamepad_open(&gp, hid_path);
 
+    dash_config_t cfg;
+    dash_config_load(&cfg, renderer, config_dir);
+
+    pager_state_t pager;
+    memset(&pager, 0, sizeof(pager));
+    pager.swipe_finger_id = -1;
+
     ui_button_t grid[GRID_BTN_COUNT];
     ui_button_t settings[SETTINGS_BTN_COUNT];
-    init_grid_buttons(grid);
+    ui_button_t modal[MODAL_BTN_COUNT];
+    memset(grid, 0, sizeof(grid));
+    sync_grid_from_config(grid, &cfg, pager.current_page);
     init_settings_buttons(settings);
+    init_modal_buttons(modal);
 
-    telemetry_t tel = { .speed_kmh = 0, .rpm = 0, .rpm_max = 2500, .game_time = "--:--" };
+    telemetry_t tel = {
+        .connected     = false,
+        .speed_kmh     = 0,
+        .rpm           = 0,
+        .rpm_max       = 2500,
+        .gear          = 0,
+        .game_time     = "--:--",
+        .fuel_pct      = -1,
+        .trip_km       = -1,
+        .range_km      = -1,
+        .avg_fuel      = -1.0f,
+        .eta           = "--:--",
+        .rest_time     = "--:--",
+    };
+    int tel_page = 0;
+    bool tel_drag_tracking = false;
+    bool tel_drag_swiped = false;
+    float tel_drag_start_x = 0.0f;
     dash_page_t page = PAGE_DASHBOARD;
 
     pointer_state_t pointers[MAX_POINTERS];
@@ -1002,27 +2162,41 @@ int main(int argc, char **argv) {
         rotation = (is_kmsdrm && win_h > win_w) ? 270 : 0;
     }
 
+    float settings_scroll_y = 0.0f;
+    bool bt_enabled = false;
+
     int logical_w = win_w;
     int logical_h = win_h;
     compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
     layout_grid_buttons(grid, logical_w, logical_h, rotation);
-    layout_settings_buttons(settings, logical_w, logical_h, rotation);
+    layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+    layout_modal_buttons(modal, logical_w, logical_h);
 
     SDL_Texture *canvas = recreate_canvas(renderer, NULL, logical_w, logical_h, rotation);
     if (rotation != 0 && !canvas) {
         rotation = 0;
         compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
         layout_grid_buttons(grid, logical_w, logical_h, rotation);
-        layout_settings_buttons(settings, logical_w, logical_h, rotation);
+        layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+        layout_modal_buttons(modal, logical_w, logical_h);
     }
 
-    bool quit = false;
-    bool do_rotate = false;
+    ui_actions_t act;
+    memset(&act, 0, sizeof(act));
+    bool light_mode = false;
+    bool confirm_shutdown = false;
 
-    while (!quit) {
+    while (!act.quit) {
+        if (pager.animating && (float)(SDL_GetTicks() - pager.anim_start_ms) >= SLIDE_ANIM_MS) {
+            pager.animating = false;
+        }
+
         ui_button_t *active_btns = NULL;
         int active_count = 0;
-        if (page == PAGE_BUTTONS) {
+        if (confirm_shutdown) {
+            active_btns = modal;
+            active_count = MODAL_BTN_COUNT;
+        } else if (page == PAGE_BUTTONS) {
             active_btns = grid;
             active_count = GRID_BTN_COUNT;
         } else if (page == PAGE_SETTINGS) {
@@ -1034,16 +2208,25 @@ int main(int argc, char **argv) {
         while (SDL_PollEvent(&e)) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
-                quit = true;
+                act.quit = true;
                 break;
 
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 SDL_GetWindowSize(window, &win_w, &win_h);
                 compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
+                settings_scroll_y = clamp_settings_scroll(settings_scroll_y, logical_h);
                 layout_grid_buttons(grid, logical_w, logical_h, rotation);
-                layout_settings_buttons(settings, logical_w, logical_h, rotation);
+                layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+                layout_modal_buttons(modal, logical_w, logical_h);
                 canvas = recreate_canvas(renderer, canvas, logical_w, logical_h, rotation);
+                break;
+
+            case SDL_EVENT_MOUSE_WHEEL:
+                if (!confirm_shutdown && page == PAGE_SETTINGS) {
+                    settings_scroll_y = clamp_settings_scroll(settings_scroll_y - e.wheel.y * 40.0f, logical_h);
+                    layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+                }
                 break;
 
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -1053,21 +2236,39 @@ int main(int argc, char **argv) {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     float lx, ly;
                     map_to_logical(e.button.x, e.button.y, win_w, win_h, rotation, &lx, &ly);
-                    int sb = sidebar_hit_test(logical_w, logical_h, rotation, lx, ly);
-                    if (sb >= 0) {
-                        if (sb != (int)page) {
-                            clear_pointers(pointers);
-                            release_all_buttons(grid, settings, &gp);
-                            page = (dash_page_t)sb;
+                    if (!confirm_shutdown) {
+                        int sb = sidebar_hit_test(logical_w, logical_h, rotation, lx, ly);
+                        if (sb >= 0) {
+                            if (sb != (int)page) {
+                                clear_pointers(pointers);
+                                release_all_buttons(grid, settings, modal, &gp);
+                                page = (dash_page_t)sb;
+                            }
+                            break;
                         }
-                        break;
+                        if (page == PAGE_DASHBOARD) {
+                            float ox = content_x(rotation);
+                            float cw = content_width(logical_w);
+                            if (lx >= ox + cw * 0.58f && ly >= TOP_BAR_H) {
+                                tel_page = (tel_page == 0) ? 1 : 0;
+                                break;
+                            }
+                        }
+                        if (page == PAGE_BUTTONS) {
+                            int vdir = vol_bar_hit_test(logical_w, logical_h, rotation, lx, ly);
+                            if (vdir != 0) {
+                                pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                                           vdir, content_width(logical_w));
+                                break;
+                            }
+                        }
                     }
                     if (active_btns) {
                         int p = find_or_alloc_pointer(pointers, true, 0);
                         if (p >= 0) {
                             pointers[p].button_idx = hit_test(active_btns, active_count, lx, ly);
                             update_page_buttons(active_btns, active_count, pointers,
-                                                &gp, &quit, &do_rotate);
+                                                &gp, &act);
                         }
                     }
                 }
@@ -1084,7 +2285,7 @@ int main(int argc, char **argv) {
                     if (p >= 0) {
                         pointers[p].button_idx = hit_test(active_btns, active_count, lx, ly);
                         update_page_buttons(active_btns, active_count, pointers,
-                                            &gp, &quit, &do_rotate);
+                                            &gp, &act);
                     }
                 }
                 break;
@@ -1102,7 +2303,7 @@ int main(int argc, char **argv) {
                         }
                     }
                     update_page_buttons(active_btns, active_count, pointers,
-                                        &gp, &quit, &do_rotate);
+                                        &gp, &act);
                 }
                 break;
 
@@ -1110,22 +2311,44 @@ int main(int argc, char **argv) {
                 if (e.key.repeat) {
                     break;
                 }
+                if (confirm_shutdown) {
+                    if (e.key.key == SDLK_ESCAPE) {
+                        act.cancel_modal = true;
+                    }
+                    break;
+                }
                 if (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_Q) {
-                    quit = true;
+                    act.quit = true;
                 } else if (e.key.key == SDLK_1) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, &gp);
+                    release_all_buttons(grid, settings, modal, &gp);
                     page = PAGE_DASHBOARD;
                 } else if (e.key.key == SDLK_2) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, &gp);
+                    release_all_buttons(grid, settings, modal, &gp);
                     page = PAGE_BUTTONS;
                 } else if (e.key.key == SDLK_3) {
                     clear_pointers(pointers);
-                    release_all_buttons(grid, settings, &gp);
+                    release_all_buttons(grid, settings, modal, &gp);
                     page = PAGE_SETTINGS;
+                } else if (e.key.key == SDLK_LEFT && page == PAGE_DASHBOARD) {
+                    tel_page = 0;
+                } else if (e.key.key == SDLK_RIGHT && page == PAGE_DASHBOARD) {
+                    tel_page = 1;
+                } else if (e.key.key == SDLK_LEFT && page == PAGE_BUTTONS) {
+                    pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                               -1, content_width(logical_w));
+                } else if (e.key.key == SDLK_RIGHT && page == PAGE_BUTTONS) {
+                    pager_step(&pager, &cfg, grid, settings, modal, pointers, &gp,
+                               1, content_width(logical_w));
+                } else if (e.key.key == SDLK_UP && page == PAGE_SETTINGS) {
+                    settings_scroll_y = clamp_settings_scroll(settings_scroll_y - 48.0f, logical_h);
+                    layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+                } else if (e.key.key == SDLK_DOWN && page == PAGE_SETTINGS) {
+                    settings_scroll_y = clamp_settings_scroll(settings_scroll_y + 48.0f, logical_h);
+                    layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
                 } else if (e.key.key == SDLK_R) {
-                    do_rotate = true;
+                    act.do_rotate = true;
                 }
                 break;
 
@@ -1134,22 +2357,58 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (do_rotate) {
-            do_rotate = false;
+        if (act.toggle_bluetooth) {
+            act.toggle_bluetooth = false;
+            bt_enabled = !bt_enabled;
+            printf("[bt] bluetooth %s (desktop dry-run)\n", bt_enabled ? "ON" : "OFF");
+            fflush(stdout);
+        }
+        if (act.toggle_theme) {
+            act.toggle_theme = false;
+            light_mode = !light_mode;
+        }
+        if (act.open_poweroff_modal) {
+            act.open_poweroff_modal = false;
             clear_pointers(pointers);
-            release_all_buttons(grid, settings, &gp);
+            release_all_buttons(grid, settings, modal, &gp);
+            confirm_shutdown = true;
+        }
+        if (act.cancel_modal) {
+            act.cancel_modal = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, modal, &gp);
+            confirm_shutdown = false;
+        }
+        if (act.confirm_poweroff) {
+            act.confirm_poweroff = false;
+            printf("[power] shutdown requested (desktop dry-run)\n");
+            fflush(stdout);
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, modal, &gp);
+            confirm_shutdown = false;
+        }
+
+        if (act.do_rotate) {
+            act.do_rotate = false;
+            clear_pointers(pointers);
+            release_all_buttons(grid, settings, modal, &gp);
             rotation = (rotation == 270) ? 90 : 270;
             compute_logical_size(win_w, win_h, rotation, &logical_w, &logical_h);
+            settings_scroll_y = clamp_settings_scroll(settings_scroll_y, logical_h);
             layout_grid_buttons(grid, logical_w, logical_h, rotation);
-            layout_settings_buttons(settings, logical_w, logical_h, rotation);
+            layout_settings_buttons(settings, logical_w, logical_h, rotation, settings_scroll_y);
+            layout_modal_buttons(modal, logical_w, logical_h);
             canvas = recreate_canvas(renderer, canvas, logical_w, logical_h, rotation);
         }
 
         if (rotation != 0 && canvas) {
             SDL_SetRenderTarget(renderer, canvas);
-            render_frame(renderer, logical_w, logical_h, page, &tel, grid, settings, &gp, rotation);
+            render_frame(renderer, logical_w, logical_h, page, &tel, tel_page,
+                         &cfg, &pager, grid, settings, modal,
+                         confirm_shutdown, light_mode, bt_enabled,
+                         settings_scroll_y, &gp, rotation);
             SDL_SetRenderTarget(renderer, NULL);
-            set_color(renderer, COL_BG);
+            set_color(renderer, g_theme->bg);
             SDL_RenderClear(renderer);
             SDL_FRect dst = {
                 ((float)win_w - (float)logical_w) * 0.5f,
@@ -1160,13 +2419,17 @@ int main(int argc, char **argv) {
             SDL_RenderTextureRotated(renderer, canvas, NULL, &dst,
                                      (double)rotation, NULL, SDL_FLIP_NONE);
         } else {
-            render_frame(renderer, logical_w, logical_h, page, &tel, grid, settings, &gp, rotation);
+            render_frame(renderer, logical_w, logical_h, page, &tel, tel_page,
+                         &cfg, &pager, grid, settings, modal,
+                         confirm_shutdown, light_mode, bt_enabled,
+                         settings_scroll_y, &gp, rotation);
         }
 
         SDL_RenderPresent(renderer);
         SDL_Delay(16);
     }
 
+    dash_config_free(&cfg);
     if (canvas) {
         SDL_DestroyTexture(canvas);
     }

@@ -65,11 +65,13 @@ bool fbdev_poll_touch(fbdev_backend_t *fb);
 
 /*
  * Drain pending non-blocking EV_KEY events from discovered gpio-keys / keypad
- * input devices. Sets page_event to 0 (KEY_POWER/KEY_END = Dashboard),
- * 1 (KEY_HOME = Buttons), or 2 (KEY_SEND = Settings) on key press (value == 1).
- * Returns true if a page-switch button was pressed.
+ * input devices.
+ *   page_event: set to 0 (KEY_POWER/KEY_END = Dashboard), 1 (KEY_HOME = Buttons),
+ *               2 (KEY_SEND = Settings), or -1 if no page button was pressed.
+ *   vol_event:  set to +1 (KEY_VOLUMEUP), -1 (KEY_VOLUMEDOWN), or 0 if none.
+ * Returns true if either a page-switch or volume button was pressed.
  */
-bool fbdev_poll_menu_keys(fbdev_backend_t *fb, int *page_event);
+bool fbdev_poll_menu_keys(fbdev_backend_t *fb, int *page_event, int *vol_event);
 
 /*
  * Poll Linux IIO accelerometer (/sys/bus/iio/devices/iio:device0) for

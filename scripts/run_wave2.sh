@@ -40,7 +40,7 @@ if pidof buffyboard >/dev/null 2>&1 || (command -v rc-service >/dev/null 2>&1 &&
     BUFFY_WAS_RUNNING=1
     sudo -n rc-service buffyboard stop >/dev/null 2>&1 || true
     if pidof buffyboard >/dev/null 2>&1; then
-        sudo -n killall buffyboard >/dev/null 2>&1 || true
+        sudo -n pkill -9 -x buffyboard >/dev/null 2>&1 || true
     fi
 fi
 
